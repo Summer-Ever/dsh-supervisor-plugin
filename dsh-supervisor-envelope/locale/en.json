@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Supervisor receipt envelope",
+    "description": "Takes supervisor callback receipts out of the Web chat stream and shows them as a small self-dismissing envelope at the top-left of the conversation area; only terminal receipts pop, running ones are recorded silently and no unread count is displayed."
+  }
+}

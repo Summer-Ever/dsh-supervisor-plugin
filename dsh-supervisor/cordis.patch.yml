@@ -1,0 +1,10 @@
+# dsh-supervisor bundle patch
+# 由 dsh bundle 安装器读取：把主机插件插入当前 profile 的插件列表。
+- insert:
+    - id: dsh-supervisor
+      name: '@local/dsh-supervisor'
+      config:
+        watch: true
+        defaultMaxDepth: 4
+        # 达到宿主 maxActiveSubagents 时，默认回收最早的空闲子代理后再重试派发
+        evictIdleOnCapacity: true

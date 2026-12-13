@@ -1,0 +1,43 @@
+# 依赖
+node_modules/
+.pnpm-store/
+
+# 打包产物（zip 只出现在 Release 资产里，不进仓库）
+*.zip
+*.zip.sha256
+*.7z
+*.tar.gz
+
+# 采集/验证产物
+.captures/
+verify/
+check-evidence.json
+*.png
+*.jpg
+*.jpeg
+*.webp
+!dsh-supervisor-ui/icon.svg
+!dsh-supervisor-envelope/icon.svg
+
+# 临时目录与测试残留
+.tmp/
+tmp/
+tmp-*
+.temp/
+*.tmp
+
+# 运行日志
+*.log
+*.jsonl
+logs/
+npm-debug.log*
+pnpm-debug.log*
+
+# 编辑器与系统
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~

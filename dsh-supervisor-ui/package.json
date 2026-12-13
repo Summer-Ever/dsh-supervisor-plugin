@@ -1,0 +1,47 @@
+{
+  "name": "dsh-supervisor-ui",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Session-scoped supervisor receipts · 会话级主管回执面板",
+  "license": "MIT",
+  "engines": {
+    "dsh": ">=0.2.1-rc.5"
+  },
+  "icon": "icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "lib/client.js",
+    "lib/supervisor-session.js",
+    "src/client.template.js",
+    "scripts/build-client.mjs",
+    "scripts/verify-client.mjs",
+    "locale/en.json",
+    "locale/zh.json",
+    "icon.svg",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  }
+}
