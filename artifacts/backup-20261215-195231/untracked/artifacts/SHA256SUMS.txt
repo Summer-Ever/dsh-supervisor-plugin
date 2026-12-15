@@ -1,0 +1,2 @@
+ba78873630b8dab0ef56efa0d135db60c89adcd77e1e085e3ad9dada9fdce55f  local-dsh-supervisor-0.2.2.tgz
+bf104f7da4f9ff3368404861707b65e8048e6fcf1b06212db0428a1e55c96737  dsh-supervisor-v0.2.2-source.tar.gz

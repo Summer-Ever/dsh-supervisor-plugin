@@ -31,15 +31,68 @@ export function modeState(id, cfg=db.loadSessionConfig(id)) {
   return {enabled,globalEnabled,sessionEnabled,registered:!!row?.supervisor && row.enabled!==false,activeMode:enabled ? cfg.routing?.mode ?? null : null}
 }
 
+const MODE_NAMES = ['economy', 'balanced', 'engineering', 'custom']
+const validMode = item => item?.routes && MODE_NAMES.includes(item.mode)
+// 全局预设（settings.json）：任何会话都看得到；读取失败不得让面板整体报错。
+function globalModes() {
+  try { return db.loadSettings().routingModes ?? {} } catch { return {} }
+}
+// 自定义路由（id 以 custom_ 开头）是全局的：汇总全局与会话局部所有预设里的 custom_* 条目，按 id 去重。
+const isCustomRoute = r => typeof r?.id === 'string' && r.id.startsWith('custom_')
+function customRoutes(cfg) {
+  const out = new Map()
+  for (const item of [...Object.values(globalModes()), ...Object.values(cfg?.routingModes ?? {}), cfg?.routingDraft, cfg?.routing]) {
+    if (!validMode(item)) continue
+    for (const r of item.routes) if (isCustomRoute(r) && !out.has(r.id)) out.set(r.id, r)
+  }
+  return [...out.values()]
+}
+// 只补缺失的路由 id：预设/草稿已有的同 id 条目一律不动，内置路由行为不变。
+function withCustomRoutes(item, customs) {
+  if (!item || !Array.isArray(item.routes) || !customs?.length) return item
+  const have = new Set(item.routes.map(r => r?.id))
+  const extra = customs.filter(r => !have.has(r.id))
+  return extra.length ? { ...item, routes: [...item.routes, ...extra] } : item
+}
+// 会话内保存的预设覆盖同名的全局预设；全局预设作为新会话的基线。
+// 同名预设按路由 id 合并：会话局部没有的全局路由 id 必须保留；自定义路由再并入每一个预设。
 function savedModes(cfg, current = cfg.routingDraft) {
-  const valid = item => item?.routes && ['economy', 'balanced', 'engineering', 'custom'].includes(item.mode)
-  const modes = Object.fromEntries(Object.entries(cfg.routingModes ?? {}).filter(([key, item]) => valid(item) && key === item.mode))
+  const pick = src => Object.fromEntries(Object.entries(src ?? {}).filter(([key, item]) => validMode(item) && key === item.mode))
+  const global = pick(globalModes()), local = pick(cfg.routingModes)
+  const modes = {}
+  for (const key of new Set([...Object.keys(global), ...Object.keys(local)])) {
+    const base = local[key] ?? global[key]
+    const g = global[key]
+    // 全局独有的路由 id（会话局部预设里没有的）补回，局部同名路由仍以局部为准。
+    const have = new Set(base.routes.map(r => r?.id))
+    const extra = g ? g.routes.filter(r => r?.id && !have.has(r.id)) : []
+    modes[key] = extra.length ? { ...base, routes: [...base.routes, ...extra] } : base
+  }
   // Active routing can predate a saved edit of the same preset. Only backfill legacy sessions.
-  for (const item of [current, cfg.routing]) if (valid(item)) modes[item.mode] ??= item
+  for (const item of [current, cfg.routing]) if (validMode(item)) modes[item.mode] ??= item
+  const customs = customRoutes(cfg)
+  for (const key of Object.keys(modes)) modes[key] = withCustomRoutes(modes[key], customs)
   return modes
+}
+// 保存/启用同时写入全局设置，让其它会话（含之后新建的会话）直接沿用这套预设。
+// updateSettings 走 mutateJson（异步），必须 await，否则写入会落到后续事件循环里被提前读到的旧值掩盖。
+async function persistGlobalMode(id, draft) {
+  try { await db.saveGlobalRoutingModes({ [draft.mode]: draft }) }
+  catch (e) { recordIssue(id, 'globalPresets.save', e, 'GLOBAL_PRESET_SAVE_FAILED'); return false }
+  return true
 }
 function saveDraft(cfg, draft) {
   return {...cfg, routingDraft:draft, routingModes:{...savedModes(cfg), [draft.mode]:draft}}
+}
+// 只补空缺：全局已有同名预设时一律不动，避免旧会话的陈旧预设盖掉别处新存的全局预设。
+async function backfillGlobalModes(id, cfg) {
+  const global = globalModes()
+  const missing = Object.fromEntries(Object.entries(cfg.routingModes ?? {})
+    .filter(([key, item]) => validMode(item) && key === item.mode && !global[key]))
+  if (!Object.keys(missing).length) return false
+  try { await db.saveGlobalRoutingModes(missing) }
+  catch (e) { recordIssue(id, 'globalPresets.backfill', e, 'GLOBAL_PRESET_BACKFILL_FAILED'); return false }
+  return true
 }
 
 export function cleanConfig(config) {
@@ -236,11 +289,12 @@ export function installMode(ctx,activate){
         const beforeMode=modeState(id)
         if(action==='save'){
           db.saveSessionConfig(saveDraft(db.loadSessionConfig(id),draft))
+          const globalSaved=await persistGlobalMode(id,draft)
           // 保存不应顺带关闭主管模式；若保存期间登记行丢失，按保存前状态恢复。
           if(beforeMode.enabled){
             try{await activate(agent,{enabled:true})}catch(e){recordIssue(id,'save.restore',e,'RESTORE_FAILED');repaired.repaired.push({id:'__mode__',from:'enabled',to:'restore-failed: '+String(e?.message||e)})}
           }
-          savedExtra={action:'saved',saved:true,modelWarnings:repaired.repaired.map(x=>`${x.id}: ${x.from} -> ${x.to}`)}
+          savedExtra={action:'saved',saved:true,globalSaved,modelWarnings:repaired.repaired.map(x=>`${x.id}: ${x.from} -> ${x.to}`)}
         }
         else {
           const state=modeState(id)
@@ -269,13 +323,18 @@ export function installMode(ctx,activate){
             await activate(agent,{enabled:true})
             await db.saveRegistryWith(()=>undefined)
           } catch(e){db.saveSessionConfig(old);if(change)agent.model.select(before);throw e}
-          savedExtra={action:'saved',saved:true,modelWarnings:repaired.repaired.map(x=>`${x.id}: ${x.from} -> ${x.to}`)}
+          const globalSaved=await persistGlobalMode(id,draft)
+          savedExtra={action:'saved',saved:true,globalSaved,modelWarnings:repaired.repaired.map(x=>`${x.id}: ${x.from} -> ${x.to}`)}
         }
       }
       const cfg=db.loadSessionConfig(id), selected=current(agent)
-      const saved=savedModes(cfg), last=cfg.routingDraft??cfg.routing
+      // 旧会话里已经存过、但全局还没有的预设：补写进全局（只补空缺，绝不覆盖全局已有值），
+      // 这样用户此前手动存好的预设不必重存一次就能对所有会话生效。
+      await backfillGlobalModes(id,cfg)
+      const saved=savedModes(cfg), last=cfg.routingDraft??cfg.routing, customs=customRoutes(cfg)
       if(process.env.SUP_DEBUG_ACK){const row=db.loadRegistry().sessions[id]??null;console.error('[ack]',JSON.stringify({id,action,row,globalEnabled:!!db.loadSettings().enabled,cfgEnabled:cfg.enabled,registered:cfg.registered,routingMode:cfg.routing?.mode??null,activeMode:modeState(id,cfg).activeMode}))}
-      return {...(savedExtra??{}),...modeState(id,cfg),models,childSelection:true,selectionState:cat.selectionState,hint:'',warnings:[],listErrors:cat.listErrors??[],current:{provider:selected.provider,model:selected.model},savedModes:saved,config:saved[last?.mode]??last??saved.economy??null,activeConfig:cfg.routing??null}
+      // 面板草稿与生效配置都并入全局自定义路由：任何预设、任何会话都能看到 custom_*。
+      return {...(savedExtra??{}),...modeState(id,cfg),models,childSelection:true,selectionState:cat.selectionState,hint:'',warnings:[],listErrors:cat.listErrors??[],current:{provider:selected.provider,model:selected.model},savedModes:saved,config:withCustomRoutes(saved[last?.mode]??last??saved.economy??null,customs),activeConfig:withCustomRoutes(cfg.routing??null,customs)}
     } catch(e){
       const issue=recordIssue(id,stage,e,'ROUTE_FAILED')
       if(e instanceof Error && Object.isExtensible(e)) e.debug=issue
@@ -295,7 +354,14 @@ export function installMode(ctx,activate){
     }
     // Separate identity lets Chat suppress panel operations while retaining manual command output.
     const spec={description:'当前会话主管路由与启停',recordInput:false,input:{hint:'JSON'},handler}
-    scope.commands?.register({...spec,name:'supervisor-mode-panel'})
+    // 宿主目前不会按命令名抑制回执，面板操作成功后在聊天里会多出一行摘要。
+    // 面板只读回执的 data 字段（见 lib/client.js unwrapReply），因此面板命令成功时清空 text，
+    // 保留 data；失败回执仍带文本，面板才能显示错误原因。手动 /supervisor-mode 不受影响。
+    const panelHandler=async args=>{
+      const reply=await handler(args)
+      return reply?.kind==='success'?{...reply,text:''}:reply
+    }
+    scope.commands?.register({...spec,name:'supervisor-mode-panel',handler:panelHandler})
     scope.commands?.register({...spec,name:'supervisor-mode'})
   })
   installStateRoute(ctx,run)

@@ -512,11 +512,26 @@ export function loadSettings() {
   return normalizeSettings(raw)
 }
 
+const ROUTING_MODE_NAMES = ['economy', 'balanced', 'engineering', 'custom']
+
+// 全局主管预设：只保留“键与 mode 一致、routes 为数组”的条目，形状校验交给 routes.mjs 的 cleanConfig。
+// 这里不做深度清洗，避免 store 反向依赖 routes（routes 已 import store）。
+function sanitizeRoutingModes(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const key of ROUTING_MODE_NAMES) {
+    const item = raw[key]
+    if (item && typeof item === 'object' && item.mode === key && Array.isArray(item.routes)) out[key] = item
+  }
+  return out
+}
+
 function normalizeSettings(raw) {
   return {
     directive: typeof raw.directive === 'string' && raw.directive ? raw.directive.slice(0, MAX_DIRECTIVE_CHARS) : DEFAULT_DIRECTIVE,
     globalRules: Array.isArray(raw.globalRules) ? raw.globalRules.slice(0, MAX_RULES) : [],
     enabled: raw.enabled !== false,
+    routingModes: sanitizeRoutingModes(raw.routingModes),
     updatedAt: Number(raw.updatedAt) || 0,
   }
 }
@@ -538,6 +553,10 @@ export function saveSettings(patch) {
         ? patch.globalRules.map(r => String(r).slice(0, MAX_RULE_CHARS)).slice(0, MAX_RULES)
         : base.globalRules,
       enabled: patch.enabled === undefined ? base.enabled : patch.enabled !== false,
+      // 全局预设：patch 给出时并入（逐个 mode 覆盖），否则原样保留，避免设置写入把预设清空。
+      routingModes: patch.routingModes === undefined
+        ? base.routingModes
+        : { ...base.routingModes, ...sanitizeRoutingModes(patch.routingModes) },
       updatedAt: Date.now(),
     }
   }
@@ -909,9 +928,18 @@ export function updateSettings(mut) {
       directive: String(next.directive ?? ''),
       globalRules: next.globalRules,
       enabled: next.enabled,
+      // mut 未提及预设时必须保留现有全局预设（规则/开关类 mut 只关心自己的字段）。
+      routingModes: next.routingModes === undefined
+        ? sanitizeRoutingModes(cur.routingModes)
+        : { ...sanitizeRoutingModes(cur.routingModes), ...sanitizeRoutingModes(next.routingModes) },
       updatedAt: next.updatedAt,
     }
   }, { fallback: {} })
+}
+
+// 把某几个 mode 的预设写入全局设置（原子读改写，不覆盖其它 mode）。
+export function saveGlobalRoutingModes(modes) {
+  return updateSettings(cur => ({ ...cur, routingModes: { ...cur.routingModes, ...modes } }))
 }
 
 export function updateActive(mut) {
