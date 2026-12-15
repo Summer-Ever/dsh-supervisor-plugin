@@ -3,8 +3,7 @@
 // DSH 没有删除会话的 API；本模块只做「归档」：把会话 id 写进
 // ctx.workspaceRegistry 的 registry-global archive set（archiveSession / unarchiveSession）。
 // 归档本身不删日志、不删父日志里的 subagent/catalog 事件，所以这里不会让面板行减少；
-// index.js 会在归档成功后把「父会话日志 + 子 id」交给 supervisor_purge 队列，
-// 由后台 helper 在 DSH 正常退出后重写父日志（删除对应 catalog 事件）来真正移除面板行。
+// 归档只写归档标记，绝不改写任何会话日志（supervisor_purge 功能已整体移除）。
 //
 // 安全边界（任何参数都不能绕过）：
 //   1. running（catalog activity === 'running'、或 Agent 注册表里有它、或 Session store 里有它）→ 绝不归档
@@ -32,7 +31,7 @@ export function backupRoot() {
     : path.join(process.env.DSH_HOME || path.join(os.homedir(), '.dsh'), 'backups')
 }
 
-/** 备份文件名前缀；保留策略只动本前缀的文件，不碰同目录下 purge-* / 其它备份。 */
+/** 备份文件名前缀；保留策略只动本前缀的文件，不碰同目录下其它前缀的备份。 */
 const BACKUP_PREFIX = 'supervisor-archive-'
 /** 备份保留上限：20 个。理由：文件名按 ISO 时间排序，20 次归档足以回滚近期批次，单文件只含会话元数据（数百 KB）。 */
 export const MAX_ARCHIVE_BACKUPS = 20

@@ -110,11 +110,35 @@ function readJsonMeta(file) {
     return { ok: false, exists: false, value: undefined, error }
   }
   try {
-    return { ok: true, exists: true, value: JSON.parse(text) }
+    // Windows 记事本 / PowerShell 5.1 `Set-Content -Encoding UTF8` 会写入 UTF-8 BOM（\uFEFF），
+    // 直接 JSON.parse 会报「Unexpected token」。BOM 不是用户数据的一部分，解析前剥离。
+    const stripped = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+    return { ok: true, exists: true, value: JSON.parse(stripped) }
   } catch (error) {
     logWarn(`dsh-supervisor: 状态文件 JSON 解析失败 ${file}: ${error?.message ?? String(error)}`)
     return { ok: false, exists: true, value: undefined, error }
   }
+}
+
+/**
+ * fail-closed：文件存在但 JSON 解析失败时抛出，绝不把「读不出来」当成「还没有」再用默认值整份覆盖。
+ * 只有文件确实不存在（exists:false）才允许走默认初始化。
+ */
+export class StoreCorruptError extends Error {
+  constructor(file, cause) {
+    super(
+      `dsh-supervisor: 状态文件已损坏，无法解析：${file}；文件已损坏，请检查或从备份恢复（本次未写入任何默认值）。原始错误：${cause?.message ?? String(cause ?? 'unknown')}`,
+    )
+    this.name = 'StoreCorruptError'
+    this.file = file
+    this.code = 'ESUPERVISORCORRUPT'
+    this.cause = cause
+  }
+}
+
+/** 读路径/写路径统一的损坏闸门：meta.exists && !meta.ok → 抛 StoreCorruptError。 */
+function assertNotCorrupt(file, meta) {
+  if (meta && meta.exists && !meta.ok) throw new StoreCorruptError(file, meta.error)
 }
 
 export function readJson(file, fallback) {
@@ -438,6 +462,8 @@ export async function mutateJson(file, patchFn, { fallback = {}, maxRetries = RE
       const run = () => {
         for (let i = 1; i <= maxRetries; i += 1) {
           const meta = readJsonMeta(file)
+          // fail-closed：文件在但解析失败 → 抛错，绝不用 fallback 重建后整份覆盖。
+          assertNotCorrupt(file, meta)
           const cur = meta.ok && meta.value && typeof meta.value === 'object' ? structuredClone(meta.value) : null
           const base = cur ?? structuredClone(fallback)
           KNOWN_REV.set(file, Math.max(KNOWN_REV.get(file) || 0, Number(cur?.rev) || 0))
@@ -450,6 +476,7 @@ export async function mutateJson(file, patchFn, { fallback = {}, maxRetries = RE
           if (useLock) {
             // 拿到锁后再确认一次：锁外重读的那一版没变才写。
             const check = readJsonMeta(file)
+            assertNotCorrupt(file, check)
             const nowRev = check.ok ? Number(check.value?.rev) || 0 : 0
             if (nowRev !== (Number(cur?.rev) || 0)) continue
           }
@@ -495,8 +522,9 @@ export function sessionFile(sessionId) {
  */
 export function loadSettings() {
   const meta = readJsonMeta(SETTINGS())
+  // 文件在（损坏）却读不出来时不能当成空设置去写，否则会把别人的设置清空。
+  assertNotCorrupt(SETTINGS(), meta)
   if (!meta.ok || !meta.value || typeof meta.value !== 'object') {
-    // 文件在（损坏）却读不出来时不能当成空设置去写，否则会把别人的设置清空。
     if (meta.ok) throw new Error(`dsh-supervisor: 设置文件不是合法 JSON: ${SETTINGS()}`)
     return normalizeSettings({})
   }
@@ -567,12 +595,14 @@ export function saveSettings(patch) {
     value: next,
     step() {
       const cur = readJsonMeta(SETTINGS())
+      assertNotCorrupt(SETTINGS(), cur)
       const rev = Number(cur.value?.rev) || 0
       writeRegistryRev(SETTINGS(), rev, { ...merge(cur.value) })
       return () => next
     },
     resync() {
       const cur = readJsonMeta(SETTINGS())
+      assertNotCorrupt(SETTINGS(), cur)
       writeRegistryRev(SETTINGS(), Number(cur.value?.rev) || 0, { ...merge(cur.value) })
       return () => next
     },
@@ -599,6 +629,8 @@ function normalizeRegistry(raw) {
 const REGISTRY_META = Symbol('dsh-supervisor.registryRev')
 
 export function loadRegistry() {
+  // fail-closed：登记表存在但解析失败时抛错，绝不返回 {sessions:{}} 让调用方整份覆盖。
+  assertNotCorrupt(REGISTRY(), readJsonMeta(REGISTRY()))
   const raw = readJsonFresh(REGISTRY(), { sessions: {} })
   const reg = normalizeRegistry(raw)
   if (reg === raw) {
@@ -879,6 +911,7 @@ function updateRegistryRowSync(id, mut, { expectRev = null } = {}) {
   const file = REGISTRY()
   return withFileLock(file, () => {
     const meta = readJsonMeta(file)
+    assertNotCorrupt(file, meta)
     const reg = normalizeRegistry(meta.ok && meta.value && typeof meta.value === 'object' ? structuredClone(meta.value) : { sessions: {} })
     const curRev = Number(reg.rev) || 0
     if (expectRev !== null && curRev !== expectRev) {
