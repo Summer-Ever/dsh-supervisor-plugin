@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
+  <rect x="3.6" y="3.6" width="28.8" height="28.8" rx="7.2" fill="#F5F2EB"/>
+  <path fill="#15171B" fill-rule="evenodd" d="M11.6 8h12.8A3.6 3.6 0 0 1 28 11.6v12.8a3.6 3.6 0 0 1-3.6 3.6H11.6A3.6 3.6 0 0 1 8 24.4V11.6A3.6 3.6 0 0 1 11.6 8Zm2 4A1.6 1.6 0 0 0 12 13.6v8.8a1.6 1.6 0 0 0 1.6 1.6h8.8a1.6 1.6 0 0 0 1.6-1.6v-8.8a1.6 1.6 0 0 0-1.6-1.6h-8.8Z"/>
+  <rect x="16.6" y="14.2" width="2.8" height="7.6" rx="0.5" fill="#E24E1B"/>
+</svg>

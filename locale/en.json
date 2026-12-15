@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "Supervisor",
+    "description": "Multi-agent orchestration for supervisor sessions: dispatch subagents, automatic callbacks, receipt panel, timeout checks, and cleanup queues.",
+    "detail": "docs/DETAIL.en.md"
+  },
+  "local-supervisor-routes": {
+    "emptyTitle": "No models available",
+    "emptyNext": "Next: authorize at least one model in this session's model/provider settings, then press \"Refresh models\".",
+    "routesGroup": "Route groups (collapsible)"
+  }
+}

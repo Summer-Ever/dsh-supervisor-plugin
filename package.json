@@ -1,0 +1,55 @@
+{
+  "name": "@local/dsh-supervisor",
+  "version": "0.2.2",
+  "private": true,
+  "description": "DSH 单包双端插件：主管协议、子代理派发与自动回调、watchdog 观察循环，以及聊天流回执信封/回执面板。",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./lib/client.js",
+    "./icon": "./assets/icon-16.svg",
+    "./locale/*.json": "./locale/*.json",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "icon": "assets/icon-16.svg",
+  "files": [
+    "index.js",
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "README.md",
+    "docs",
+    "locale/*.json",
+    "assets/icon.svg",
+    "assets/icon-16.svg",
+    "assets/icon-plate.svg",
+    "README-安装.md"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.3.0-rc.1"
+  },
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "supervisor",
+    "subagent"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-api-session-controller",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-renderer"
+      ]
+    }
+  }
+}
