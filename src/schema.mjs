@@ -74,30 +74,10 @@ export const TOOL_SCHEMAS = {
     name_pattern: { type: 'string', description: '按名字过滤；含正则元字符时按正则，否则按前缀（如 probe-、evict-empirical/）' },
     limit: { type: 'integer', minimum: 1, description: '单次最多归档多少个会话' },
     only_inactive: { type: 'boolean', description: '默认 true：只把 catalog 明确报告 inactive 的行纳入候选。false 额外允许 activity 未知的 diagnostic 行；running 守卫始终生效' },
-    prune: { type: 'boolean', description: '默认 true：归档成功后把对应子代理从父会话子代理列表永久移除（排队到 DSH 正常退出后重写父日志）。false 只归档、不清理面板行' },
   }),
   supervisor_unarchive: paramSchema({
     backup_path: { type: 'string', description: 'supervisor_archive 写出的备份文件绝对路径；与 session_ids 二选一' },
     session_ids: { type: 'array', items: { type: 'string' }, maxItems: 2000, description: '要取消归档的会话 id 列表；与 backup_path 二选一' },
     dry_run: { type: 'boolean', description: '默认 true：只返回将要恢复的清单，不写任何状态' },
   }),
-  supervisor_purge: paramSchema({
-    ids: {
-      type: 'array',
-      items: { type: 'string' },
-      minItems: 1,
-      maxItems: 2000,
-      description: '要清理的 childId 列表（子代理会话 id）；命中的 subagent/catalog 事件会在 DSH 退出后被删除',
-    },
-    keep: {
-      type: 'array',
-      items: { type: 'string' },
-      maxItems: 2000,
-      description: '永不删除的 childId 列表；与 ids 同时命中时以 keep 为准',
-    },
-    applyNow: {
-      type: 'boolean',
-      description: '默认 false：只排队，等 DSH 正常退出后由后台 helper 执行；true：若宿主进程已退出则立即执行（DSH 运行中仍不会写日志）',
-    },
-  }, ['ids']),
 }

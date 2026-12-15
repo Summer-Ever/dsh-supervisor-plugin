@@ -15,7 +15,6 @@ import { agentOptionsFromArgs, buildChildPrompt, formatActivationResult, normali
 import { deliverToAgent, formatCallback } from './src/notify.mjs'
 import { startWatchLoop } from './src/watch-loop.mjs'
 import { PROTECTED_SESSION_IDS, backupRoot, planArchive, runArchive, withCreatedAt } from './src/archive.mjs'
-import { enqueuePurge, resolveParentLog, dshHomeDir } from './src/purge.mjs'
 import { installSelfWorkGuard, selfWorkWarning } from './src/self-work-guard.mjs'
 import { appendReportProtocol } from './src/report-protocol.mjs'
 import { runStartupCheck } from './src/startup-check.mjs'
@@ -467,7 +466,7 @@ export function apply(ctx, config = {}) {
       .split(',').map(s => s.trim()).filter(Boolean)
   }
 
-  async function archiveSessions({ dry_run, name_pattern, limit, only_inactive, prune = true }, id, parent) {
+  async function archiveSessions({ dry_run, name_pattern, limit, only_inactive }, id, parent) {
     const registry = service('workspaceRegistry')
     if (!registry || typeof registry.archiveSession !== 'function') {
       throw Error('workspaceRegistry.archiveSession 不可用（需要 @deepseek-ai/dsh-workspace）')
@@ -501,52 +500,8 @@ export function apply(ctx, config = {}) {
       stillRunning: isLiveSession,
     })
 
-    // 归档成功后把对应子代理从父会话子代理列表移除：按 parentId 找到父日志，排队给 helper。
-    // DSH 运行中只写队列、绝不碰日志；helper 等 DSH 正常退出后重写父日志。
-    let pruneResult = null
-    if (!result.dry_run && prune !== false && result.archived.length) {
-      const groups = new Map()
-      for (const row of result.archived) {
-        const parentId = row.parentId ? String(row.parentId) : ''
-        if (!parentId) continue
-        if (!groups.has(parentId)) groups.set(parentId, [])
-        groups.get(parentId).push(String(row.id))
-      }
-      const home = dshHomeDir()
-      const targets = []
-      const skipped = []
-      for (const [parentId, childIds] of groups) {
-        const log = resolveParentLog(home, parentId)
-        if (!log) { skipped.push({ parent_id: parentId, ids: childIds, reason: 'parent-log-not-found' }); continue }
-        targets.push({ log, ids: childIds, keep: [], deleteStorage: false })
-      }
-      pruneResult = { queued: 0, targets: [], skipped }
-      if (targets.length) {
-        try {
-          const queued = enqueuePurge({ targets })
-          pruneResult = {
-            queued: queued.queued,
-            targets: queued.targets,
-            queue_path: queued.queue_path,
-            helper_pid: queued.helper_pid,
-            skipped,
-          }
-        } catch (error) {
-          pruneResult.error = String(error?.message || error)
-        }
-      }
-    }
-    return { ok: true, supervisor: String(id), root: rootId, ...result, prune: pruneResult }
-  }
-
-  /**
-   * supervisor_purge：只排队 + 启动 detached helper；DSH 运行期间绝不碰日志。
-   * 真正的重写发生在 DSH 正常退出、日志锁释放之后（helper 轮询等待）。
-   */
-  function purge({ ids, keep = [], applyNow = false }, id) {
-    if (!Array.isArray(ids) || !ids.length) throw Error('ids 必须是长度 ≥1 的 childId 数组')
-    if (keep !== undefined && !Array.isArray(keep)) throw Error('keep 必须是 childId 数组')
-    return enqueuePurge({ ids, keep, applyNow: applyNow === true, sessionId: String(id) })
+    // 归档只写归档标记，绝不改写会话日志（supervisor_purge 功能已整体移除）。
+    return { ok: true, supervisor: String(id), root: rootId, ...result }
   }
 
   async function unarchiveSessions({ backup_path, session_ids, dry_run }, id) {
@@ -597,9 +552,8 @@ export function apply(ctx, config = {}) {
     set_rules: ['设置本会话或全局规则。禁止写入密钥、令牌或口令。', rules],
     cancel: ['取消本主管名下的在途派发。', cancel],
     cleanup: ['删除本主管过期已关闭记录、已解决检查单及过期日志。默认保留 7 天。', cleanup],
-    archive: ['批量归档子代理会话（只写归档标记，绝不删除）。prune 默认 true：归档成功后把对应子代理从父会话子代理列表永久移除（排队到 DSH 正常退出后由 helper 重写父日志；unarchive 只恢复会话列表可见性，无法恢复面板行）。默认 dry_run=true。绝不归档 running / root / 当前会话 / 受保护会话。', archiveSessions],
+    archive: ['批量归档子代理会话（只写归档标记，绝不删除）。归档不再改写任何会话日志，也不清理面板行（supervisor_purge 已移除）。默认 dry_run=true。绝不归档 running / root / 当前会话 / 受保护会话。', archiveSessions],
     unarchive: ['回滚 supervisor_archive：按备份文件或 id 列表取消归档。默认 dry_run=true。', unarchiveSessions],
-    purge: ['把要清理的子代理会话（childId）排队，DSH 正常退出后由后台 helper 删除命中的 subagent/catalog 事件、移走会话目录与 projcache，下次启动面板即干净。重写会重排 seq 并重映射 headerSeq/sourceEventSeqs，任一校验失败自动回滚。DSH 运行中绝不写日志；applyNow 默认 false 只排队。返回 queued 数量、日志/队列/结果路径与 helper pid；keep 优先级最高。', purge],
   }
   ctx.inject(['systemPrompt'], scope => {
     try {

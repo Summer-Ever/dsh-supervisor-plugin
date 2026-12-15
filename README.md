@@ -22,7 +22,7 @@
 | 验收 | `supervisor_review` 记录证据和结论。需要补验时可用 `previous_id` 关联上一轮。`supervisor_cancel` 取消在途任务。 |
 | 维护 | `supervisor_archive` 和 `supervisor_unarchive` 管理归档。`supervisor_cleanup` 可先用 `dry_run: true` 预览过期记录。 |
 
-发布包不预置私人会话，升级前请用 `SUPERVISOR_ARCHIVE_PROTECTED` 指定需要额外保护的会话。派发内容与回执可能包含项目数据。状态默认位于 `$DSH_HOME/supervisor`，可用 `SUPERVISOR_HOME` 指定其他目录。请勿在规则或任务中放入密钥。`supervisor_purge` 会在宿主退出后改写会话日志并移走会话目录，使用前请备份并核实目标。
+发布包不预置私人会话，升级前请用 `SUPERVISOR_ARCHIVE_PROTECTED` 指定需要额外保护的会话。派发内容与回执可能包含项目数据。状态默认位于 `$DSH_HOME/supervisor`，可用 `SUPERVISOR_HOME` 指定其他目录。请勿在规则或任务中放入密钥。`supervisor_purge` 已整体移除：插件不再改写会话日志、不再移走会话目录或 projcache，`supervisor_archive` 只写归档标记。
 
 ## 开发与验证
 
