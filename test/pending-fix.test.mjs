@@ -18,6 +18,11 @@ process.env.SUPERVISOR_CALLBACK_RETRY_DELAY_MS = '5'
 const { apply } = await import('../index.js')
 const subordinates = await import('../src/subordinates.mjs')
 const { scanOnce } = await import('../src/watch-loop.mjs')
+const store = await import('../src/store.mjs')
+// 夹具身份准备（仅会话身份，不改任何断言）：SUPERVISOR_EXEC 的 sup-1 需具备主管身份，
+// 新的调用者授权守卫才会放行 supervisor_dispatch / supervisor_status。
+await store.registerSession({ sessionId: 'sup-1', cwd: 'C:/tmp', title: '测试主管' })
+await store.setSessionFlags('sup-1', { supervisor: true, enabled: true })
 
 after(() => {
   rmSync(HOME, { recursive: true, force: true })

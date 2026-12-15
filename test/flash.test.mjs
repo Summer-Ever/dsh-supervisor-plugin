@@ -41,8 +41,13 @@ test('Flash dispatch has no plugin concurrency cap and reports paging risk once'
   let section
   const ctx={inject(_,fn){fn(ctx)},on(k,fn){(events[k]??=[]).push(fn)},tools:{register(t){tools[t.name]=t}},systemPrompt:{section(s){section=s}},agents:{get:()=>({followup:m=>msgs.push(m)})},subagents:{startActivation:()=>({result:new Promise(()=>{})})}}
   apply(ctx,{watch:false})
+  // 夹具身份准备：dispatch_batch / status 属管理类工具，要求调用会话已在登记表里启用主管模式
+  // （index.js requireSupervisor → supervisorToolVerdict），否则报「当前会话未启用主管模式」。
+  const reg=db.loadRegistry()
+  reg.sessions.flash={...(reg.sessions.flash||{}),supervisor:true,enabled:true}
+  await db.saveRegistry(reg)
   const exec=id=>({agent:{session:{id,meta:{}},options:{model:'deepseek-v4.1-flash'},ctx:{tools:{guard:()=>()=>{}}}}})
-  const call=(name,args)=>tools['supervisor_'+name].execute(args,exec('flash'))
+  const call=async(name,args)=>tools['supervisor_'+name].execute(args,exec('flash'))
   const batchSize=15
   const batch=await call('dispatch_batch',{tasks:Array.from({length:batchSize},(_,i)=>({task:'check '+i}))})
   assert.deepEqual(batch.failed,[])

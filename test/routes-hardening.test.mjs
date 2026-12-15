@@ -18,7 +18,10 @@ function setup(opts = {}) {
   const agent = { session: { id: 'unlock-' + Math.random().toString(36).slice(2, 8) }, options: { provider: 'p', model: 'm4' }, status: 'idle',
     model: { current: () => agent.options, select: s => { agent.options = s } } }
   const ctx = {
-    llm: opts.llm === undefined ? { listProviders: () => [{ id: 'p' }, { id: 'q' }], listModels: async (id) => id === 'p' ? models : [{ id: 'other' }], resolveCallConfig: async () => {} } : opts.llm,
+    // 档位来源已改为宿主解析接口 resolveModelInfo（返回的档位元素带 id），listModels 不再带 reasoning。
+    llm: opts.llm === undefined ? { listProviders: () => [{ id: 'p' }, { id: 'q' }], listModels: async (id) => id === 'p' ? models : [{ id: 'other' }],
+      resolveCallConfig: async () => {},
+      resolveModelInfo: async (_provider, model) => model === 'flash' ? { id: 'flash', reasoning: { efforts: [{ id: 'low', name: '低' }] } } : { id: model } } : opts.llm,
     // 宿主仍可能报告一个很窄的 allowedRoutes；插件必须完全忽略它。
     subagentModelSelection: { allowedRoutes: () => [{ provider: 'p', model: 'm4' }] },
     sessionController: { agents: { serializeImageAdmission: (_, fn) => fn() } },

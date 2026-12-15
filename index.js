@@ -15,10 +15,10 @@ import { agentOptionsFromArgs, buildChildPrompt, formatActivationResult, normali
 import { deliverToAgent, formatCallback } from './src/notify.mjs'
 import { startWatchLoop } from './src/watch-loop.mjs'
 import { PROTECTED_SESSION_IDS, backupRoot, planArchive, runArchive, withCreatedAt } from './src/archive.mjs'
-import { installSelfWorkGuard, selfWorkWarning } from './src/self-work-guard.mjs'
+import { installSelfWorkGuard, selfWorkWarning, selfWorkGuardWarning, supervisorToolVerdict } from './src/self-work-guard.mjs'
 import { appendReportProtocol } from './src/report-protocol.mjs'
 import { runStartupCheck } from './src/startup-check.mjs'
-import { readFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 
 export const name = 'dsh-supervisor'
@@ -44,6 +44,9 @@ function protocol(ctx, context, budget) {
         // 本回合主管已直接编辑 >2 个文件：系统提示每步重算，触发后该回合剩余步骤都带 ⚠ 强制提示。
         const forced = selfWorkWarning(sessionId)
         if (forced) parts.push(forced)
+        // 护栏注册失败必须让主管看见，不能只留在日志里。
+        const guardDown = selfWorkGuardWarning()
+        if (guardDown) parts.push(guardDown)
       }
     }
     const entry = jobs.loadSubordinate(sessionId)
@@ -61,7 +64,37 @@ function owned(id, supervisor) {
   return row
 }
 
-function cleanup({ older_than_days = 7, dry_run = false }, supervisor) {
+/** 被派发的子代理会话只保留 supervisor_report，其余管理类工具一律拒绝。 */
+function denySubordinate(id, tool) {
+  const row = jobs.loadSubordinateRaw(id)
+  if (row && String(row.sessionId) === String(id)) {
+    throw Error(`当前会话是被派发的子代理，supervisor_${tool} 仅供主管会话调用；子代理只能使用 supervisor_report。`)
+  }
+}
+
+/** 管理类工具只允许“已启用主管模式”的会话调用；身份不可判定时 fail-closed，绝无默认放行。 */
+function requireSupervisor(id, tool) {
+  denySubordinate(id, tool)
+  // 判定统一收口在 self-work-guard 的三态身份函数里：只有 identity === 'supervisor' 才放行。
+  const verdict = supervisorToolVerdict({ sessionId: id, tool })
+  if (verdict.decision === 'allow') return db.loadRegistry().sessions[String(id)]
+  const reason = String(verdict.reason ?? '')
+  if (reason.startsWith('registry-unreadable')) {
+    throw Error(`无法读取会话登记表，supervisor_${tool} 拒绝执行：${reason.slice('registry-unreadable:'.length).trim()}`)
+  }
+  if (reason === 'supervisor-disabled') {
+    throw Error(`当前会话的主管模式已停用，supervisor_${tool} 拒绝执行。请先调用 supervisor_enable({ enabled: true })。`)
+  }
+  throw Error(`当前会话未启用主管模式，supervisor_${tool} 仅供主管会话调用。请先调用 supervisor_enable。`)
+}
+
+/** supervisor_enable 是进入主管模式的唯一入口，非主管可调用；其余管理类工具一律要求主管身份。 */
+function authorize(id, tool) {
+  if (tool === 'enable') return denySubordinate(id, tool)
+  return requireSupervisor(id, tool)
+}
+
+async function cleanup({ older_than_days = 7, dry_run = false }, supervisor) {
   if (!Number.isFinite(older_than_days) || older_than_days < 0 || older_than_days > 3650) throw Error('保留天数须为 0–3650')
   const cutoff = Date.now() - older_than_days * 86400000
   const rows = jobs.listSubordinates().filter(row => row.supervisor === supervisor)
@@ -76,7 +109,11 @@ function cleanup({ older_than_days = 7, dry_run = false }, supervisor) {
     for (const { sessionId } of expired) {
       if (owned(sessionId, supervisor)?.closedAt && jobs.deleteSubordinateRecord(sessionId)) removed.push(sessionId)
     }
-    if (prunable_checks || prunable_check_logs) db.saveSessionConfig({ ...cfg, checks, checkLog })
+    if (prunable_checks || prunable_check_logs) {
+      await db.saveSessionConfig({ ...cfg, checks, checkLog })
+      const after = db.loadSessionConfig(supervisor)
+      if (after.checks.some(c => c.resolvedAt && Number(c.resolvedAt) < cutoff)) throw Error('检查单清理写入后校验失败：落盘内容与请求不一致')
+    }
   }
   return { ok: true, supervisor, dry_run, older_than_days, cutoff, records_scanned: rows.length,
     open_records: rows.filter(r => !r.closedAt).length, removable: expired.length, removed_count: removed.length,
@@ -84,25 +121,54 @@ function cleanup({ older_than_days = 7, dry_run = false }, supervisor) {
     pruned_check_logs: dry_run ? 0 : prunable_check_logs }
 }
 
-function rules({ scope, rules, directive }, id) {
-  if (!['local','global'].includes(scope)) throw Error('scope 必须是 local 或 global')
-  if (rules !== undefined && (!Array.isArray(rules) || rules.length > 50 || rules.some(r => typeof r !== 'string' || r.length > 2000))) throw Error('最多 50 条规则，每条最多 2000 字')
-  if (directive !== undefined && (typeof directive !== 'string' || directive.length > 4000)) throw Error('指令最多 4000 字')
-  if (scope === 'global') {
-    // store.saveSettings 的返回值不是设置快照（syncFacade 落盘后可能返回 {}），
-    // 计数必须回读 loadSettings()，否则规则其实已存盘却把调用方抛成 TypeError。
-    db.saveSettings({ globalRules: rules, directive })
-    const next = db.loadSettings()
-    return { ok: true, scope, rules: next.globalRules.length, directive: next.directive }
-  }
-  const cfg = db.loadSessionConfig(id)
-  cfg.rules = rules ?? cfg.rules
-  cfg.directive = directive ?? cfg.directive
-  db.saveSessionConfig(cfg)
-  return { ok: true, scope, rules: cfg.rules.length }
+/** 旧全局规则备份目录：<STATE_ROOT>/artifacts/，只增不删，可恢复、可看见。 */
+function rulesBackupDir() {
+  return path.join(db.STATE_ROOT, 'artifacts')
 }
 
-function resolveCheck({ check_id, outcome, note }, id) {
+function backupGlobalRules(before, id) {
+  const prevRules = [...(before.globalRules || [])]
+  const prevDirective = before.directive || ''
+  if (!prevRules.length && !prevDirective) return { path: '', replaced: { count: 0, rules: [], directive: '' } }
+  const dir = rulesBackupDir()
+  mkdirSync(dir, { recursive: true })
+  const safe = String(id).replace(/[^\w.-]/g, '_').slice(0, 40)
+  const file = path.join(dir, `global-rules-backup-${Date.now()}-${safe}.json`)
+  const payload = { kind: 'dsh-supervisor-global-rules-backup', at: new Date().toISOString(), sessionId: String(id),
+    settings: { directive: prevDirective, globalRules: prevRules, enabled: before.enabled !== false } }
+  writeFileSync(file, JSON.stringify(payload, null, 2))
+  return { path: file, replaced: { count: prevRules.length, rules: prevRules, directive: prevDirective } }
+}
+
+function sameList(a, b) {
+  return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => String(v) === String(b[i]))
+}
+
+async function rules({ scope, rules: nextRules, directive }, id) {
+  if (!['local','global'].includes(scope)) throw Error('scope 必须是 local 或 global')
+  if (nextRules !== undefined && (!Array.isArray(nextRules) || nextRules.length > 50 || nextRules.some(r => typeof r !== 'string' || r.length > 2000))) throw Error('最多 50 条规则，每条最多 2000 字')
+  if (directive !== undefined && (typeof directive !== 'string' || directive.length > 4000)) throw Error('指令最多 4000 字')
+  if (scope === 'global') {
+    // 整份替换语义保留，但旧内容先备份到 artifacts/（备份失败即抛错，绝不先覆盖）。
+    const before = db.loadSettings()
+    const backup = backupGlobalRules(before, id)
+    // 写操作必须 await；saveSettings 的返回值不是设置快照，计数一律回读 loadSettings()。
+    await db.saveSettings({ globalRules: nextRules, directive })
+    const next = db.loadSettings()
+    if (nextRules !== undefined && !sameList(next.globalRules, nextRules)) throw Error('全局规则写入后校验失败：落盘内容与请求不一致')
+    if (typeof directive === 'string' && directive && next.directive !== directive) throw Error('全局指令写入后校验失败：落盘内容与请求不一致')
+    return { ok: true, scope, rules: next.globalRules.length, directive: next.directive, backup_path: backup.path, replaced: backup.replaced }
+  }
+  const cfg = db.loadSessionConfig(id)
+  cfg.rules = nextRules ?? cfg.rules
+  cfg.directive = directive ?? cfg.directive
+  await db.saveSessionConfig(cfg)
+  const after = db.loadSessionConfig(id)
+  if (!sameList(after.rules ?? [], cfg.rules ?? [])) throw Error('会话规则写入后校验失败：落盘内容与请求不一致')
+  return { ok: true, scope, rules: (after.rules ?? []).length }
+}
+
+async function resolveCheck({ check_id, outcome, note }, id) {
   if (!db.loadRegistry().sessions[id]?.supervisor) throw Error('当前会话不是主管会话')
   if (!db.CHECK_OUTCOMES.includes(outcome)) throw Error('无效检查结果')
   const cfg = db.loadSessionConfig(id)
@@ -112,7 +178,9 @@ function resolveCheck({ check_id, outcome, note }, id) {
   const at = Date.now()
   cfg.checks = cfg.checks.map(c => c === ticket ? { ...c, resolvedAt: at, outcome, note: String(note ?? '').slice(0,2000) } : c)
   cfg.checkLog.push({ at, checkId: check_id, action: 'resolve', outcome })
-  db.saveSessionConfig(cfg)
+  await db.saveSessionConfig(cfg)
+  const saved = db.loadSessionConfig(id).checks.find(c => c.id === check_id)
+  if (!saved?.resolvedAt) throw Error('检查单写入后校验失败：落盘内容与请求不一致')
   return { ok: true, check_id, outcome }
 }
 
@@ -302,6 +370,8 @@ export function apply(ctx, config = {}) {
     const cfg = db.loadSessionConfig(supervisor)
     if (cfg.routing) args = await resolveRoute(ctx, parent, args, cfg)
     else if (args.route != null) throw Error('当前会话未配置路由，请先在主管模式中保存并启用')
+    // resolveRoute 把「覆盖被忽略 / 预算被钳制」记在 route_notice；必须带到派工回执，否则调用方只看到静默覆盖。
+    const routeNotice = Array.isArray(args.route_notice) ? args.route_notice.map(String) : []
     // 未启用路由模式时也允许显式指定 provider/model/reasoning_effort，不再拦截。
     const focus = focusFields(args)
     const limits = limitsFor(args)
@@ -314,7 +384,7 @@ export function apply(ctx, config = {}) {
       for (const [id, job] of [...starting, ...rt.active]) {
         if (job.workKey !== key || job.controller.signal.aborted) continue
         if (starting.has(id) && !await job.ready) throw Error('相同派工启动失败，未复用。请核对失败回执。')
-        return { ok: true, child_id: id, supervisor, name: job.name, status: 'reused', reused: true }
+        return { ok: true, child_id: id, supervisor, name: job.name, status: 'reused', reused: true, route_notice: routeNotice }
       }
     }
     const label = args.label?.trim() || task.slice(0,80)
@@ -322,8 +392,9 @@ export function apply(ctx, config = {}) {
     const childName = sanitizeName(args.name, automatic)
     // 重启后 registry 已有主管行：activate() 不会再跑，但 guard 可能尚未挂载，这里补一次。
     const supervisorRow = db.loadRegistry().sessions[supervisor]
-    if (!supervisorRow?.supervisor) await activate(parent, {})
-    else ensureWaitGuard(parent, supervisor)
+    // 不再自动自封主管：未启用主管模式的会话必须先 supervisor_enable。
+    if (!supervisorRow?.supervisor) throw Error('当前会话未启用主管模式，不能派工。请先调用 supervisor_enable 启用主管协议。')
+    ensureWaitGuard(parent, supervisor)
     const childId = randomUUID(), controller = new AbortController()
     jobs.registerSubordinate({ sessionId: childId, supervisor, supervisorLabel: parent.session.meta?.title,
       title: label, task, cwd, provider: args.provider, model: args.model, ownerInstance: rt.instanceId })
@@ -386,7 +457,7 @@ export function apply(ctx, config = {}) {
         return finish(failure(error))
       }
     ).catch(error => ctx.logger?.warn?.(`${name}: ${childId} 结算失败 ${marker(recordIssue(supervisor,'dispatch.settle',error,'SETTLE_FAILED'))}`))
-    return { ok: true, child_id: childId, name: childName, supervisor, status: 'dispatched' }
+    return { ok: true, child_id: childId, name: childName, supervisor, status: 'dispatched', route_notice: routeNotice }
   }
 
   async function batch({ tasks }, id, parent) {
@@ -572,6 +643,8 @@ export function apply(ctx, config = {}) {
           const parent = exec?.agent, id = parent?.session?.id
           try {
             if (!id) throw Error('缺少 agent.session.id')
+            // 调用期鉴权：注册期拿不到调用会话身份，execute 里的 exec.agent.session.id 才是可信来源。
+            if (key !== 'report') authorize(String(id), key)
             return await run(args, String(id), parent)
           } catch (error) {
             const issue = recordIssue(id, 'tool.'+key, error, 'TOOL_FAILED')

@@ -53,6 +53,7 @@ export function buildChildPrompt(task) {
     '你是主管派发的执行会话，只负责本任务。',
     '1. 开始前确认目标、输入与验收标准；不要调用 supervisor_dispatch 再向下派发。',
     '2. 完成、失败、受阻或需要授权时，立即调用 supervisor_report 汇报（outcome = running / resumed / stalled / done / blocked / need-approval），不要等轮末。',
+    '硬性要求：完成 supervisor_report 后立即结束本轮，不要再输出任何总结、复述或补充说明；除 supervisor_report 外不要再调用其他工具。',
     '3. 汇报与最终答复都要给出结论、实际改动/命令与验证证据，并明确未验证项。',
   ].join('\n')
 }

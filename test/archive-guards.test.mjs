@@ -14,6 +14,7 @@ process.env.SUPERVISOR_HOME = mkdtempSync(path.join(root, 'sandbox-'))
 
 const { apply } = await import('../index.js')
 const { PROTECTED_SESSION_IDS } = await import('../src/archive.mjs')
+const db = await import('../src/store.mjs')
 
 const ROOT_ID = 'root-session-0000'
 const CALLER_ID = ROOT_ID
@@ -71,7 +72,18 @@ function fixture({ liveIds = [RUNNING_ID], archived = [], failArchive = new Set(
     },
   }
   apply(ctx, { watch: false })
-  const call = (key, args = {}, who = CALLER_ID) => tools[`supervisor_${key}`].execute(args, { agent: { session: { id: who } } })
+  // 夹具身份准备：管理类工具（archive / unarchive）现在要求调用会话已在登记表里启用主管模式
+  // （index.js requireSupervisor → supervisorToolVerdict），否则报「当前会话未启用主管模式」。
+  const asSupervisor = async who => {
+    const id = String(who)
+    const reg = db.loadRegistry()
+    reg.sessions[id] = { ...(reg.sessions[id] || {}), supervisor: true, enabled: true }
+    await db.saveRegistry(reg)
+  }
+  const call = async (key, args = {}, who = CALLER_ID) => {
+    await asSupervisor(who)
+    return tools[`supervisor_${key}`].execute(args, { agent: { session: { id: who } } })
+  }
   return { tools, call, registry, calls, archivedSet }
 }
 

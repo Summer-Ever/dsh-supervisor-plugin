@@ -15,9 +15,9 @@ const DISPATCH_PROPERTIES = {
   independent: { type: 'boolean', description: '仅有意独立复核同一任务时设 true，默认复用相同在途任务' },
   scope: { type: 'string', maxLength: 500, description: '允许处理的范围、排除项和停止条件' },
   acceptance: { type: 'string', maxLength: 500, description: '可验证的交付标准和所需证据' },
-  max_tokens: { type: 'integer', minimum: 1, description: '单次派工累计输入输出 Token 上限，DS Flash 和 MiniMax M4 默认 400000，其他 2000000' },
-  max_steps: { type: 'integer', minimum: 1, description: '完成步数上限，DS Flash 和 MiniMax M4 默认 24，其他 80' },
-  max_minutes: { type: 'integer', minimum: 1, description: '派工分钟上限，DS Flash 和 MiniMax M4 默认 20，其他 60' },
+  max_tokens: { type: 'integer', minimum: 1, default: 400000, description: '单次派工累计输入输出 Token 上限，省略时按保守默认 400000；DS Flash 和 MiniMax M4 默认 400000，其他 2000000' },
+  max_steps: { type: 'integer', minimum: 1, default: 24, description: '完成步数上限，省略时按保守默认 24；DS Flash 和 MiniMax M4 默认 24，其他 80' },
+  max_minutes: { type: 'integer', minimum: 1, default: 20, description: '派工分钟上限，省略时按保守默认 20；DS Flash 和 MiniMax M4 默认 20，其他 60' },
   max_depth: { type: 'integer', minimum: 0, description: '子代理最大委派深度，默认由插件配置决定' },
   cwd: { type: 'string', description: '子代理初始工作目录' },
 }

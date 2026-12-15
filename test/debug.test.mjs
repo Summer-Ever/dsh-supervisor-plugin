@@ -13,7 +13,8 @@ test('summary followed by HTML login retains both stages without raw data',async
   const c=client({kind:'success',text:'secret'},{ok:true,status:200,json:async()=>{throw Error('secret')}})
   await assert.rejects(c.request('private-session','save'),e=>{
     const report=c.reportText(e.issues)
-    assert.match(report,/save.readback SUMMARY_ONLY/);assert.match(report,/NON_JSON HTTP 200 lib\/client.js:\d+:\d+/)
+    // 写入已生效但回读不可用：第一段标明 WRITE_APPLIED_READBACK_UNAVAILABLE，第二段保留回读失败本身的原因与源码位置。
+    assert.match(report,/save\.readback WRITE_APPLIED_READBACK_UNAVAILABLE/);assert.match(report,/NON_JSON HTTP 200 lib\/client\.js:\d+:\d+/)
     assert.doesNotMatch(report,/secret|private-session/);return true
   })
 })

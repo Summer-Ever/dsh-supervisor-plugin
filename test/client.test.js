@@ -16,12 +16,12 @@ vm.runInNewContext(source.replace('name: PLUGIN_ID,', EXPORTS), {
 })
 
 function modeTransport(result, state, ok=true) {
-  const calls=[]
+  const calls=[],sent=[]
   const request=vm.runInNewContext(`(function(){${source.slice(source.indexOf('function unwrapReply('),source.indexOf('function Editor('))};return request})()`,{
-    scope:{remote:{commands:{execute:async()=>({ok:true,value:{result}})}}},t:key=>key,
+    scope:{remote:{commands:{execute:async(sessionId,command)=>{sent.push(command);return {ok:true,value:{result}}}}}},t:key=>key,
     fetch:async url=>{calls.push(url);return {ok,status:ok?200:503,json:async()=>({ok,state})}}
   })
-  return {request,calls}
+  return {request,calls,sent}
 }
 const live={models:[{provider:'magpie',model:'auto/deepseek-v4.1-flash'}],enabled:true,registered:true,config:{mode:'balanced'}}
 for(const action of ['save','enable','disable']) test(`mode ${action} summary reloads current session`,async()=>{
@@ -33,9 +33,25 @@ for(const action of ['save','enable','disable']) test(`mode ${action} summary re
 test('mode summary cannot fabricate empty state on read failure',async()=>{
   await assert.rejects(modeTransport({kind:'success',text:'saved'},null,false).request('s','save'),/503/)
 })
-test('mode complete reply needs no second request',async()=>{
-  const {request,calls}=modeTransport({kind:'success',data:live})
-  assert.equal(await request('s','save'),live);assert.equal(calls.length,0)
+test('mode complete reply is read back once through the read-only route',async()=>{
+  // 面板成功回执只带一句摘要，result.data 不再被采信；状态必须且只能从只读路由回读一次。
+  const state={...live,enabled:false}
+  const {request,calls,sent}=modeTransport({kind:'success',text:'主管配置已保存',data:live},state)
+  assert.equal(await request('s','save'),state)
+  assert.deepEqual(calls,['/supervisor-mode/state?session=s'])
+  assert.equal(sent.length,1)
+})
+test('mode write applied with unavailable readback says so and never resends the command',async()=>{
+  const {request,calls,sent}=modeTransport({kind:'success',text:'主管配置已保存',data:live},undefined)
+  await assert.rejects(request('s','save'),e=>{
+    assert.equal(e.issues[0].stage,'save.readback')
+    assert.equal(e.issues[0].code,'WRITE_APPLIED_READBACK_UNAVAILABLE')
+    assert.equal(e.writeApplied,true)
+    assert.match(e.message,/readbackUnavailable/)
+    return true
+  })
+  assert.deepEqual(calls,['/supervisor-mode/state?session=s'])
+  assert.equal(sent.length,1)
 })
 const row = (id, status = 'done') => ({ id, status, text: String(id) })
 const four = [1, 2, 3, 4].map(id => row(id))

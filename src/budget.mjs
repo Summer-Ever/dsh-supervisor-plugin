@@ -4,11 +4,14 @@ export function isFlashModel(model) {
   return FLASH_MODEL.test(String(model ?? ''))
 }
 
+// 缺省上限：调用方省略 max_* 时也必须有界，取插件现有保守默认（与 schema 描述一致）。
+export const DEFAULT_LIMITS = Object.freeze({ tokens: 400000, steps: 24, minutes: 20 })
+
 export function limitsFor(args) {
   const limits = {}
   for (const key of ['tokens','steps','minutes']) {
     const value = args['max_'+key]
-    if (value == null) continue
+    if (value == null) { limits[key] = DEFAULT_LIMITS[key]; continue }
     if (!Number.isSafeInteger(value) || value < 1) throw Error(`预算 ${key} 必须是正整数`)
     limits[key] = value
   }
@@ -38,7 +41,11 @@ export function account(b, event, now) {
       } else b.completed++
     }
   }
-  if (b.tokens && b.used >= b.tokens) return 'tokens'
-  if (b.steps && b.completed >= b.steps) return 'steps'
-  if (b.minutes && now - b.start >= b.minutes * 60000) return 'time'
+  // meter 任何情况下都必须能判定超限：预算对象缺项时回落到保守默认，绝不允许“无上限”。
+  const tokens = Number.isSafeInteger(b.tokens) && b.tokens > 0 ? b.tokens : DEFAULT_LIMITS.tokens
+  const steps = Number.isSafeInteger(b.steps) && b.steps > 0 ? b.steps : DEFAULT_LIMITS.steps
+  const minutes = Number.isSafeInteger(b.minutes) && b.minutes > 0 ? b.minutes : DEFAULT_LIMITS.minutes
+  if (b.used >= tokens) return 'tokens'
+  if (b.completed >= steps) return 'steps'
+  if (now - b.start >= minutes * 60000) return 'time'
 }

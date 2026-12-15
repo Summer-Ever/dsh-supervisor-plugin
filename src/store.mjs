@@ -112,7 +112,8 @@ function readJsonMeta(file) {
   try {
     // Windows 记事本 / PowerShell 5.1 `Set-Content -Encoding UTF8` 会写入 UTF-8 BOM（\uFEFF），
     // 直接 JSON.parse 会报「Unexpected token」。BOM 不是用户数据的一部分，解析前剥离。
-    const stripped = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+    // 同时容错「BOM 前面还有空白/零宽字符」以及多个 BOM 的手工编辑产物。
+    const stripped = text.replace(/^[\s\uFEFF\u200B]+/, '')
     return { ok: true, exists: true, value: JSON.parse(stripped) }
   } catch (error) {
     logWarn(`dsh-supervisor: 状态文件 JSON 解析失败 ${file}: ${error?.message ?? String(error)}`)
@@ -228,6 +229,23 @@ export function writeJsonLines(file, lines) {
   return writeJsonText(file, lines.length ? `${lines.join('\n')}\n` : '')
 }
 
+/**
+ * rename 到目标时可能被并发进程短暂占用（Windows 上表现为 EPERM/EBUSY/EACCES）。
+ * 只对这三个码退避重试；其它错误码（ENOENT/EIO/ENOSPC…）一律立刻抛出，不掩盖。
+ */
+const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+/** 退避序列（毫秒）；最后一项之后仍失败则抛出原错误。带 ±20% 抖动避免两个进程同步重试。 */
+export const RENAME_RETRY_DELAYS_MS = [20, 60, 180]
+
+/**
+ * 测试接缝：仅供 test/store-eperm-retry.test.mjs 注入可控的 rename / 退避以确定性复现 EPERM。
+ * 生产路径不触碰它（默认实现就是 renameSync / sleepSync）。
+ */
+export const __writeTestHooks = {
+  rename: (from, to) => renameSync(from, to),
+  sleep: ms => sleepSync(ms),
+}
+
 function writeJsonText(file, text) {
   ensureDir(path.dirname(file))
   const dir = path.dirname(file)
@@ -243,7 +261,24 @@ function writeJsonText(file, text) {
     }
     closeSync(fd)
     fd = null
-    renameSync(tmp, file)
+    // 重试只重跑 rename：tmp 已完整写好并 fsync，内容与目标都不变，
+    // 因此同一份数据不会被写两次；rename 失败时目标文件未被改动。
+    let renameError = null
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        __writeTestHooks.rename(tmp, file)
+        renameError = null
+        break
+      } catch (error) {
+        if (!RETRYABLE_RENAME_CODES.has(error?.code) || attempt >= RENAME_RETRY_DELAYS_MS.length) throw error
+        renameError = error
+        const base = RENAME_RETRY_DELAYS_MS[attempt]
+        const jitter = Math.floor(base * 0.2 * Math.random())
+        logWarn(`dsh-supervisor: rename 状态文件被占用 ${file}: ${error.code}，${base + jitter}ms 后重试（第 ${attempt + 1} 次）`)
+        __writeTestHooks.sleep(base + jitter)
+      }
+    }
+    if (renameError) throw renameError
   } catch (error) {
     if (fd !== null) {
       try {
@@ -374,9 +409,13 @@ function lockPathFor(file) {
   return `${file}.lock`
 }
 
+/** 本进程当前同步调用栈上已持有的锁文件；同进程重入直接放行，避免自锁。 */
+const HELD_LOCKS = new Set()
+
 function withFileLock(file, fn) {
   if (lockDisabled()) return fn()
   const lockFile = lockPathFor(file)
+  if (HELD_LOCKS.has(lockFile)) return fn()
   const deadline = Date.now() + lockWaitMs()
   const token = `${process.pid}:${randomUUID()}`
   ensureDir(path.dirname(lockFile))
@@ -386,7 +425,10 @@ function withFileLock(file, fn) {
       writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token, at: Date.now() }), { flag: 'wx' })
       break
     } catch (error) {
-      if (error?.code !== 'EEXIST') throw error
+      // EEXIST = 别人持锁；EPERM/EBUSY/EACCES = Windows 上创建锁文件时被并发占用。
+      // 后者原先直接抛出（实测丢过一次 registry 写），现在同样当作争用重试，直到超时再抛原错误。
+      if (error?.code !== 'EEXIST' && !RETRYABLE_RENAME_CODES.has(error?.code)) throw error
+      if (error?.code !== 'EEXIST' && Date.now() >= deadline) throw error
       // 持有者进程已死则回收僵尸锁，避免永久卡死。
       let holder = null
       try {
@@ -415,9 +457,11 @@ function withFileLock(file, fn) {
       delay = Math.min(delay * 2, LOCK_POLL_MS.max)
     }
   }
+  HELD_LOCKS.add(lockFile)
   try {
     return fn()
   } finally {
+    HELD_LOCKS.delete(lockFile)
     try {
       const now = JSON.parse(readFileSync(lockFile, 'utf8'))
       if (now?.token === token) rmSync(lockFile, { force: true })
@@ -594,17 +638,21 @@ export function saveSettings(patch) {
     where: 'saveSettings',
     value: next,
     step() {
-      const cur = readJsonMeta(SETTINGS())
-      assertNotCorrupt(SETTINGS(), cur)
-      const rev = Number(cur.value?.rev) || 0
-      writeRegistryRev(SETTINGS(), rev, { ...merge(cur.value) })
-      return () => next
+      return withFileLock(SETTINGS(), () => {
+        const cur = readJsonMeta(SETTINGS())
+        assertNotCorrupt(SETTINGS(), cur)
+        const rev = Number(cur.value?.rev) || 0
+        writeRegistryRev(SETTINGS(), rev, { ...merge(cur.value) })
+        return () => next
+      })
     },
     resync() {
-      const cur = readJsonMeta(SETTINGS())
-      assertNotCorrupt(SETTINGS(), cur)
-      writeRegistryRev(SETTINGS(), Number(cur.value?.rev) || 0, { ...merge(cur.value) })
-      return () => next
+      return withFileLock(SETTINGS(), () => {
+        const cur = readJsonMeta(SETTINGS())
+        assertNotCorrupt(SETTINGS(), cur)
+        writeRegistryRev(SETTINGS(), Number(cur.value?.rev) || 0, { ...merge(cur.value) })
+        return () => next
+      })
     },
   })
 }
@@ -614,6 +662,20 @@ export function saveSettings(patch) {
  * 读-改之间文件被换过（ESUPERVISORSTALE），调用方同步跳板会重读重放；否则 rev+1 原子写。
  */
 function writeRegistryRev(file, rev, value) {
+  // 写前复核（与 mutateJson 的锁内复核同款）：读-改之间别人写过（rev 变了）就抛 stale，
+  // 交给调用方的 resync 基于最新内容重放，绝不拿旧快照整份覆盖别人的新内容。
+  const check = readJsonMeta(file)
+  assertNotCorrupt(file, check)
+  const nowRev = check.ok ? Number(check.value?.rev) || 0 : 0
+  if (nowRev !== (Number(rev) || 0)) {
+    const error = new Error(
+      `dsh-supervisor: 写前 rev 复核失配 ${file}: expected=${Number(rev) || 0} actual=${nowRev}；本次写入已放弃（未覆盖他人数据），由调用方重读重放`,
+    )
+    error.code = 'ESUPERVISORSTALE'
+    error.stale = true
+    error.file = file
+    throw error
+  }
   const next = nextRev(rev, file)
   writeJson(file, { ...value, rev: next })
   KNOWN_REV.set(file, next)
@@ -710,8 +772,14 @@ export function setActive(sessionId) {
 }
 
 function commitActive(next) {
-  const rev = Number(readJsonMeta(ACTIVE()).value?.rev) || 0
-  writeRegistryRev(ACTIVE(), rev, next)
+  // 锁内「读 → 复核 rev → 写」，配合 writeRegistryRev 的写前复核：并发写不会互相覆盖。
+  return withFileLock(ACTIVE(), () => {
+    // fail-closed：active.json 存在但解析失败时抛错，绝不用 rev=0 + 默认指针整份覆盖原文件。
+    const meta = readJsonMeta(ACTIVE())
+    assertNotCorrupt(ACTIVE(), meta)
+    const rev = Number(meta.value?.rev) || 0
+    writeRegistryRev(ACTIVE(), rev, next)
+  })
 }
 
 function upsertSession(reg, id, mutate) {
@@ -1225,21 +1293,26 @@ export function saveSessionConfig(cfg) {
   }
 
   const cur = readJsonMeta(sessionFile(id))
+  // fail-closed：会话配置存在但解析失败时抛错，绝不按「没有最新内容」重建后整份覆盖原文件。
+  assertNotCorrupt(sessionFile(id), cur)
   const next = build(cur.value)
+  // 锁内重读 → 重跑 build → CAS 写：读-改-写之间不再有窗口（原先只在锁外读一次再写）。
+  const lockedWrite = () => {
+    const now = readJsonMeta(sessionFile(id))
+    assertNotCorrupt(sessionFile(id), now)
+    const built = build(now.value)
+    writeRegistryRev(sessionFile(id), Number(now.value?.rev) || 0, built)
+    return () => built
+  }
   // 同步跳板：没人占锁就地写完；有异步写排队则按顺序排进同一条链。
   const value = syncFacade({
     where: 'saveSessionConfig',
     value: next,
     step() {
-      // 重新取一次 rev：上面 build 与这里之间若有人写过，nextRev 会判 stale 并走 resync 重放。
-      writeRegistryRev(sessionFile(id), Number(readJsonMeta(sessionFile(id)).value?.rev) || 0, next)
-      return () => next
+      return withFileLock(sessionFile(id), lockedWrite)
     },
     resync() {
-      const again = readJsonMeta(sessionFile(id))
-      const built = build(again.value)
-      writeRegistryRev(sessionFile(id), Number(again.value?.rev) || 0, built)
-      return () => built
+      return withFileLock(sessionFile(id), lockedWrite)
     },
   })
   return Promise.resolve(formatSync(value))
@@ -1378,32 +1451,79 @@ export function listSessionConfigs() {
   }
 }
 
+/** 单条注入项（directive / 规则）上限，与写入侧上限一致。 */
+export const MAX_INJECT_RULE_CHARS = MAX_RULE_CHARS
+export const MAX_INJECT_DIRECTIVE_CHARS = MAX_DIRECTIVE_CHARS
+/** 整份注入（systemPrompt 片段）字符上限，超出即截断自定义部分并在注入里注明。 */
+export const MAX_INJECTION_CHARS = 20_000
+
+const INJECT_TRUNCATED_NOTE = '（本条内容超长，已截断）'
+const INJECT_TOTAL_TRUNCATED_NOTE = `- （注入内容超过 ${MAX_INJECTION_CHARS} 字符上限，自定义规则部分已截断）`
+
+/**
+ * 中和自定义文本里的标签：任何 `</tag>` 闭合标签与 `<supervisor-session` 开标签都会被转义，
+ * 这样规则里的 `</supervisor-session>` 文本上不可能提前结束注入块、覆盖内置主管边界。
+ * 超长按 max 截断并在文本里注明。
+ */
+function sanitizeInjected(text, max) {
+  const neutralized = String(text ?? '')
+    .replace(/<\s*\/\s*([A-Za-z][\w:.-]*)\s*>/g, '<\\/$1>')
+    .replace(/<\s*(supervisor-session)\b/gi, '<\\$1')
+  if (neutralized.length <= max) return neutralized
+  return `${neutralized.slice(0, max)}${INJECT_TRUNCATED_NOTE}`
+}
+
 export function renderInjection(settings, cfg) {
-  const rules = settings?.globalRules || []
-  const local = cfg?.rules || []
-  const out = ['<supervisor-session>']
-  out.push('## 主管指令')
-  const directive = cfg?.directive || settings?.directive || DEFAULT_DIRECTIVE
-  out.push(directive === DEFAULT_DIRECTIVE ? '按回调推进，必要时用 supervisor_status 查证、supervisor_check_report 关闭检查单。全部验收后汇总结果和未验证项。' : directive)
-  out.push('')
-  out.push('## 主管职责边界（插件内置，强制）')
-  out.push(...BUILTIN_SUPERVISOR_RULES.map((rule) => `- ${rule}`))
+  const rules = Array.isArray(settings?.globalRules) ? settings.globalRules : []
+  const local = Array.isArray(cfg?.rules) ? cfg.rules : []
+  const head = ['<supervisor-session>', '## 主管指令']
+  const rawDirective = cfg?.directive || settings?.directive || DEFAULT_DIRECTIVE
+  head.push(
+    rawDirective === DEFAULT_DIRECTIVE
+      ? '按回调推进，必要时用 supervisor_status 查证、supervisor_check_report 关闭检查单。全部验收后汇总结果和未验证项。'
+      : sanitizeInjected(rawDirective, MAX_INJECT_DIRECTIVE_CHARS),
+  )
+  head.push('')
+  head.push('## 主管职责边界（插件内置，强制）')
+  head.push(...BUILTIN_SUPERVISOR_RULES.map((rule) => `- ${rule}`))
+
+  const tail = [
+    '',
+    '## 记忆写入规则',
+    '- 需要长期生效的条目用 supervisor_set_rules 写入「全局主管规则」；只对本会话有效的写入「本会话规则」。',
+    '- 绝不把密钥、令牌、口令写进主管指令或任何规则。',
+    '</supervisor-session>',
+  ]
+
+  let body = []
   if (rules.length) {
-    out.push('')
-    out.push('## 全局主管规则')
-    rules.forEach((r, i) => out.push(`${i + 1}. ${r}`))
+    body.push('', '## 全局主管规则')
+    rules.forEach((r, i) => body.push(`${i + 1}. ${sanitizeInjected(r, MAX_INJECT_RULE_CHARS)}`))
   }
   if (local.length) {
-    out.push('')
-    out.push('## 本会话规则')
-    local.forEach((r, i) => out.push(`${i + 1}. ${r}`))
+    body.push('', '## 本会话规则')
+    local.forEach((r, i) => body.push(`${i + 1}. ${sanitizeInjected(r, MAX_INJECT_RULE_CHARS)}`))
   }
-  out.push('')
-  out.push('## 记忆写入规则')
-  out.push('- 需要长期生效的条目用 supervisor_set_rules 写入「全局主管规则」；只对本会话有效的写入「本会话规则」。')
-  out.push('- 绝不把密钥、令牌、口令写进主管指令或任何规则。')
-  out.push('</supervisor-session>')
-  return out.join('\n')
+
+  // 整体上限：只截自定义部分，内置边界与收尾标签永远完整保留。
+  const fixedLen = [...head, ...tail].join('\n').length
+  const budget = MAX_INJECTION_CHARS - fixedLen - INJECT_TOTAL_TRUNCATED_NOTE.length - 2
+  const bodyLen = body.join('\n').length
+  if (bodyLen > budget) {
+    const kept = []
+    let used = 0
+    for (const line of body) {
+      if (used + line.length + 1 > budget) {
+        const remain = budget - used - 1
+        if (remain > 0) kept.push(line.slice(0, remain))
+        break
+      }
+      kept.push(line)
+      used += line.length + 1
+    }
+    body = [...kept, INJECT_TOTAL_TRUNCATED_NOTE]
+  }
+  return [...head, ...body, ...tail].join('\n')
 }
 
 export function newCheckId() {

@@ -21,6 +21,13 @@ const db = await import('../src/store.mjs')
 const jobs = await import('../src/subordinates.mjs')
 const { scanOnce, startWatchLoop } = await import('../src/watch-loop.mjs')
 const { formatCallback } = await import('../src/notify.mjs')
+// 夹具身份准备（仅会话身份，不改任何断言）：下列用例直接调用管理类工具，
+// 按新的调用者授权守卫要求，先在登记表里为它们备好主管身份。
+async function prepareSupervisorIdentity(sessionId) {
+  await db.registerSession({ sessionId, cwd: '', title: `夹具主管 ${sessionId}` })
+  await db.setSessionFlags(sessionId, { supervisor: true, enabled: true })
+}
+for (const id of ['names', 'receipt', 'offline', 'legacy']) await prepareSupervisorIdentity(id)
 function fixture(id, overrides = {}, prepare) {
   const tools = {}, warnings = [], messages = [], specs = [], handlers = new Map()
   let section

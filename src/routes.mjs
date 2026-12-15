@@ -1,5 +1,6 @@
 import {recordIssue,recentIssues,marker} from './debug.mjs'
 import * as db from './store.mjs'
+import {DEFAULT_LIMITS} from './budget.mjs'
 
 // 模型选择不设白名单、授权或目录校验：宿主公布的全部模型都可选、可保存、可启用。
 const caps = ['max_tokens','max_steps','max_minutes']
@@ -128,7 +129,11 @@ async function catalog(ctx,agent,only) {
   const providers=llm.listProviders().filter(p=>!only||p.id===only)
   const listErrors=[]
   const lists=await Promise.all(providers.map(async p=>{
-    try{return (await llm.listModels(p.id)).map(m=>({provider:p.id,model:m.id,efforts:(m.reasoning?.efforts??[]).map(e=>e.id),child:true}))}
+    try{return await Promise.all((await llm.listModels(p.id)).map(async m=>{
+      let efforts=[]
+      try{const info=await llm.resolveModelInfo(p.id,m.id);efforts=(info?.reasoning?.efforts??[]).map(e=>e.id)}catch(e){efforts=[]}
+      return {provider:p.id,model:m.id,efforts,child:true}
+    }))}
     catch(e){recordIssue(agent.session.id,'catalog.listModels',e,'PROVIDER_FAILED');listErrors.push({provider:p.id,message:String(e?.message||e)});return []}
   }))
   const models=lists.flat()
@@ -174,9 +179,33 @@ export async function resolveRoute(ctx,agent,args,cfg){
   if(!r) throw Error(`路由 ${route} 未配置或已禁用`)
   const latest=db.loadSessionConfig(id)
   if(!modeState(id,latest).enabled||JSON.stringify(latest.routing)!==JSON.stringify(cfg.routing)) throw Error('派工配置已变化，请重新确认')
-  // 允许每次派工显式覆盖 provider/model/reasoning_effort；未指定时使用该路由保存的值。
-  const out={...args,route,provider:args.provider||r.provider,model:args.model||r.model,reasoning_effort:args.reasoning_effort??r.reasoning_effort}
-  for(const k of caps) out[k]=Math.min(args[k]??r[k],r[k])
+  // 路由已保存的模型项优先：单次参数覆盖一律忽略并明示（不静默）；路由未保存（空串）时仍允许显式指定。
+  // 覆盖与预算钳制都写日志（ctx.logger.warn + recordIssue），并通过 out.route_notice 交给派工返回结果。
+  const notices=[]
+  const note=(stage,code,message)=>{
+    notices.push(message)
+    ctx?.logger?.warn?.(`[supervisor] ${id} ${route}: ${message}`)
+    recordIssue(id,stage,null,code)
+  }
+  const pick=(key,arg)=>{
+    const saved=typeof r[key]==='string'?r[key].trim():''
+    const requested=typeof arg==='string'?arg.trim():''
+    if(!saved) return requested
+    if(requested&&requested!==saved) note('route.override','MODEL_OVERRIDE_IGNORED',`覆盖被忽略：${key} 请求 ${requested}，实际使用路由模型 ${saved}`)
+    return saved
+  }
+  const out={...args,route,provider:pick('provider',args.provider),model:pick('model',args.model),reasoning_effort:pick('reasoning_effort',args.reasoning_effort)}
+  for(const k of caps){
+    // 路由未配置合法上限（历史配置）时回落到保守默认，绝不出现无上限预算。
+    const cap=Number.isSafeInteger(r[k])&&r[k]>=1?r[k]:DEFAULT_LIMITS[k.replace('max_','')]
+    const requested=args[k]
+    if(requested!=null){
+      if(!Number.isSafeInteger(requested)||requested<1) throw Error(`预算 ${k} 必须是正整数`)
+      if(requested>cap) note('route.clamp','BUDGET_CLAMPED',`预算被钳制：${k} 请求 ${requested}，实际使用路由上限 ${cap}`)
+    }
+    out[k]=Math.min(requested??cap,cap)
+  }
+  if(notices.length) out.route_notice=notices
   return out
 }
 // ---- 只读 HTTP 通道（面板读取不再走命令通道）----
@@ -259,6 +288,13 @@ export function parseCommandInput(rawInput) {
 export function commandReply(state,{action='get',format}={}) {
   if(format==='json') return {kind:'success',text:JSON.stringify(state),data:state,format:'json'}
   return {kind:'success',text:formatStateSummary(state,{action}),data:state,format:'summary'}
+}
+
+// 面板成功回执的一句话摘要：宿主无条件渲染 command 行，text 缺省会回退成「已完成」，
+// 所以这里沿用 commandReply 文案的首行，压成单行、≤60 字符（超长截断加省略号）。
+export function panelReplyText(text) {
+  const line=String(text??'').split('\n').map(s=>s.trim()).find(s=>s)||'主管模式'
+  return line.length>60?line.slice(0,59)+'…':line
 }
 
 export function installMode(ctx,activate){
@@ -354,12 +390,12 @@ export function installMode(ctx,activate){
     }
     // Separate identity lets Chat suppress panel operations while retaining manual command output.
     const spec={description:'当前会话主管路由与启停',recordInput:false,input:{hint:'JSON'},handler}
-    // 宿主目前不会按命令名抑制回执，面板操作成功后在聊天里会多出一行摘要。
-    // 面板只读回执的 data 字段（见 lib/client.js unwrapReply），因此面板命令成功时清空 text，
-    // 保留 data；失败回执仍带文本，面板才能显示错误原因。手动 /supervisor-mode 不受影响。
+    // 宿主对每次命令都会无条件落一行 command 记录，text 只决定这行摘要（缺省回退「已完成」）。
+    // 面板成功回执因此保留一句单行摘要；失败回执仍带原文，面板才能显示错误原因。
     const panelHandler=async args=>{
       const reply=await handler(args)
-      return reply?.kind==='success'?{...reply,text:''}:reply
+      if(reply?.kind!=='success')return reply
+      return {...reply,text:panelReplyText(reply.text)}
     }
     scope.commands?.register({...spec,name:'supervisor-mode-panel',handler:panelHandler})
     scope.commands?.register({...spec,name:'supervisor-mode'})

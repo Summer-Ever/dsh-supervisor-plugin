@@ -64,6 +64,12 @@ function makeExec(sessionId, title = '测试主管') {
   return { agent: { session: { id: sessionId, meta: { cwd: 'C:/tmp', title } }, options: {} } }
 }
 
+// 夹具身份准备（仅会话身份，不改任何断言）：本文件里以主管身份调用管理类工具的会话，
+// 按新的调用者授权守卫要求，先在登记表里备好主管身份。
+for (const sessionId of ['sup-1', 'sup-2', 'sup-cleanup', 'economy-a', 'economy-override', 'routing-a', 'routing-b']) {
+  await store.registerSession({ sessionId, cwd: '', title: `夹具主管 ${sessionId}` })
+  await store.setSessionFlags(sessionId, { supervisor: true, enabled: true })
+}
 function createHarness({ startActivationImpl, config = {}, listDescendants } = {}) {
   const handlers = new Map()
   const tools = new Map()
@@ -1101,12 +1107,13 @@ test('回收通知投递失败：记录已关闭，不再由待处理列表兜�
 
 test('预算：累计输入输出，重复事件只算一次，超限取消并忽略迟到结果', async () => {
   const h = createHarness()
-  // 只传 Token 预算，不能因父模型是 Flash 追加步数上限。
+  // 只传 Token 预算：步数/分钟回落到保守默认，而不是因父模型是 Flash 追加隐式步数上限。
   const flashLead = { agent: { session: { id: 'sup-1', meta: { cwd: 'C:/tmp', title: '测试主管' } }, options: { provider: 'p', model: 'deepseek-v4.1-flash' } } }
   const {child_id: id} = await h.tools.get('supervisor_dispatch').execute({task:'budget',max_tokens:100}, flashLead)
   const a = h.activations[0]
   assert.match(a.spec.prompt[0].text,/100 个累计输入输出 Token/)
-  assert.doesNotMatch(a.spec.prompt[0].text,/\d+ 步/)
+  assert.match(a.spec.prompt[0].text,/24 步/)
+  assert.match(a.spec.prompt[0].text,/20 分钟/)
   const emit = step => h.emit('session/event',{id},{type:'assistant/message',data:{turn:1,step,usage:{inputTokens:45,outputTokens:5,cachedTokens:40}}})
   emit(1); emit(1)
   assert.equal(a.spec.signal.aborted,false)
@@ -1131,9 +1138,12 @@ test('预算：无用量时按步数停止，不影响同批其他任务', async
 })
 
 test('预算：无隐式模型限制、显式时间边界及非法参数', async () => {
-  const {account,limitsFor}=await import('../src/budget.mjs')
-  assert.deepEqual(limitsFor({}),{})
-  assert.equal(account({used:9999999,completed:500,start:0},null,99999999),undefined)
+  const {account,limitsFor,DEFAULT_LIMITS}=await import('../src/budget.mjs')
+  // 缺省不再是无上限：三项回落到保守默认，且与模型无关（不因 Flash 追加隐式限制）。
+  assert.deepEqual(limitsFor({}),{tokens:400000,steps:24,minutes:20})
+  assert.deepEqual(DEFAULT_LIMITS,{tokens:400000,steps:24,minutes:20})
+  // 预算对象缺项也必须能判定超限：used 超默认 tokens 上限即返回 'tokens'。
+  assert.equal(account({used:9999999,completed:500,start:0},null,99999999),'tokens')
   const limits=limitsFor({max_minutes:20})
   assert.throws(()=>limitsFor({max_steps:0}))
   assert.equal(account({...limits,start:0},null,1199999),undefined)
