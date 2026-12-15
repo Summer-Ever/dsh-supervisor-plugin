@@ -20,6 +20,9 @@ import { appendReportProtocol } from './src/report-protocol.mjs'
 import { runStartupCheck } from './src/startup-check.mjs'
 import { readFileSync, mkdirSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
+import { SessionMemoryStore, resolveDataDir, listScoped } from './src/memory-store.mjs'
+import { assertGlobalScope } from './src/memory-policy.mjs'
+import { POLICY_TEXT, renderMemorySection } from './src/memory-render.mjs'
 
 export const name = 'dsh-supervisor'
 export const inject = ['tools', 'agents', 'subagents']
@@ -626,7 +629,234 @@ export function apply(ctx, config = {}) {
     archive: ['批量归档子代理会话（只写归档标记，绝不删除）。归档不再改写任何会话日志，也不清理面板行（supervisor_purge 已移除）。默认 dry_run=true。绝不归档 running / root / 当前会话 / 受保护会话。', archiveSessions],
     unarchive: ['回滚 supervisor_archive：按备份文件或 id 列表取消归档。默认 dry_run=true。', unarchiveSessions],
   }
+  // ── 记忆模块（移植自 dsh-session-memory）：工具名/参数/输出/策略语义与原实现一致 ──
+  // 差异只有两处：① 写 API 是 async，必须 await；② dataDir 走 resolveDataDir（默认 ~/.dsh/session-memory 或 $DSH_HOME/session-memory，磁盘格式零改动）。
+  // 工具通过 scope.tools.register 全局注册：主管会话、普通会话、下属子代理会话一律可见可调用，不做任何按会话的可见性门。
+  const memoryConfig = config.memory ?? {}
+  const memorySettings = {
+    dataDir: resolveDataDir(memoryConfig),
+    maxEntriesPerScope: memoryConfig.maxEntriesPerScope ?? 100,
+    maxCharsPerEntry: memoryConfig.maxCharsPerEntry ?? 1000,
+    maxPromptChars: memoryConfig.maxPromptChars ?? 6000,
+    globalRequiresExplicitRequest: memoryConfig.globalRequiresExplicitRequest !== false,
+  }
+  const memoryStore = new SessionMemoryStore(memorySettings)
+
+  /** 所有会话的系统提示里注入记忆规则与当前记忆；没有会话 id 时返回空串（工具本身仍全局可见）。 */
+  const memorySectionText = sessionId => {
+    const id = String(sessionId ?? '')
+    if (!id) return ''
+    try {
+      return renderMemorySection(memoryStore, id, memorySettings)
+    } catch (error) {
+      const message = error?.message ?? String(error)
+      ctx.logger?.warn?.(`${name}: 记忆小节渲染失败：${message}`)
+      return `${POLICY_TEXT}\n\n(Memory store unavailable: ${message})`
+    }
+  }
+
+  const MEMORY_ENTRY_SCHEMA = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      id: { type: 'string' },
+      scope: { type: 'string', enum: ['session', 'global'] },
+      content: { type: 'string' },
+      createdAt: { type: 'integer' },
+      updatedAt: { type: 'integer' },
+    },
+    required: ['id', 'scope', 'content', 'createdAt', 'updatedAt'],
+  }
+  const memoryScopeParam = description => ({ type: 'string', enum: ['session', 'global'], description })
+  const memoryAllScopeParam = { type: 'string', enum: ['session', 'global', 'all'], description: 'Which memories to use; default all.' }
+  const memoryTextResult = text => [{ type: 'text', text }]
+  const memoryAgentOf = exec => {
+    const agent = exec?.agent
+    if (!agent?.session?.id) throw Error('memory tools require an owning agent session')
+    return agent
+  }
+  const memoryTools = {
+    memory_add: {
+      name: 'memory_add',
+      description:
+        'Store a durable memory. Defaults to the current session (scope="session"). Use scope="global" ONLY when the user explicitly says "记入全局记忆" or "global memory" in the current request; never infer it.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['content'],
+        properties: {
+          content: { type: 'string', description: "Memory text to store, in the user's language." },
+          scope: memoryScopeParam(
+            'session = this conversation only (default); global = all sessions (requires explicit user request).',
+          ),
+          confirm_global: {
+            type: 'boolean',
+            description: 'Set true only when the current user request explicitly asks to store this in global memory.',
+          },
+        },
+      },
+      output: {
+        schema: MEMORY_ENTRY_SCHEMA,
+        render(args, value) {
+          return memoryTextResult(
+            `已写入${value.scope === 'global' ? '全局' : '会话'}记忆（${value.id.slice(0, 8)}）：${value.content}`,
+          )
+        },
+      },
+      async execute(args = {}, exec) {
+        const agent = memoryAgentOf(exec)
+        const scope = args.scope ?? 'session'
+        assertGlobalScope(agent.session, { scope, confirm_global: args.confirm_global }, memorySettings)
+        const entry = await memoryStore.add(scope, String(agent.session.id), args.content)
+        return { ...entry, scope }
+      },
+    },
+    memory_list: {
+      name: 'memory_list',
+      description: 'List memories visible to this session: its own session memories plus global memories.',
+      parameters: { type: 'object', additionalProperties: false, properties: { scope: memoryAllScopeParam } },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['scope', 'entries'],
+          properties: { scope: { type: 'string' }, entries: { type: 'array', items: MEMORY_ENTRY_SCHEMA } },
+        },
+        render(args, value) {
+          if (value.entries.length === 0) return memoryTextResult('没有记忆。')
+          return memoryTextResult(
+            value.entries.map(entry => `- [${entry.id.slice(0, 8)}] (${entry.scope}) ${entry.content}`).join('\n'),
+          )
+        },
+      },
+      async execute(args = {}, exec) {
+        const agent = memoryAgentOf(exec)
+        const scope = args.scope ?? 'all'
+        return { scope, entries: listScoped(memoryStore, scope, String(agent.session.id)) }
+      },
+    },
+    memory_search: {
+      name: 'memory_search',
+      description: 'Search session and/or global memories by case-insensitive substring.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['query'],
+        properties: {
+          query: { type: 'string', description: 'Text to search for.' },
+          scope: memoryAllScopeParam,
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['query', 'entries'],
+          properties: { query: { type: 'string' }, entries: { type: 'array', items: MEMORY_ENTRY_SCHEMA } },
+        },
+        render(args, value) {
+          if (value.entries.length === 0) return memoryTextResult('没有匹配的记忆。')
+          return memoryTextResult(
+            value.entries.map(entry => `- [${entry.id.slice(0, 8)}] (${entry.scope}) ${entry.content}`).join('\n'),
+          )
+        },
+      },
+      async execute(args = {}, exec) {
+        const agent = memoryAgentOf(exec)
+        const scope = args.scope ?? 'all'
+        const sessionId = String(agent.session.id)
+        const decorate = (entry, entryScope) => ({ ...entry, scope: entryScope })
+        if (scope === 'all') {
+          return {
+            query: args.query,
+            entries: [
+              ...memoryStore.search('global', sessionId, args.query).map(entry => decorate(entry, 'global')),
+              ...memoryStore.search('session', sessionId, args.query).map(entry => decorate(entry, 'session')),
+            ],
+          }
+        }
+        return {
+          query: args.query,
+          entries: memoryStore.search(scope, sessionId, args.query).map(entry => decorate(entry, scope)),
+        }
+      },
+    },
+    memory_update: {
+      name: 'memory_update',
+      description:
+        'Update an existing memory by id or 8-character id prefix. Defaults to the current session; global requires the same explicit user request as memory_add.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id', 'content'],
+        properties: {
+          id: { type: 'string', description: 'Full id or unique id prefix.' },
+          content: { type: 'string', description: 'New memory text.' },
+          scope: memoryScopeParam('session (default) or global.'),
+          confirm_global: { type: 'boolean', description: 'Set true only for an explicitly user-approved global update.' },
+        },
+      },
+      output: {
+        schema: MEMORY_ENTRY_SCHEMA,
+        render(args, value) {
+          return memoryTextResult(
+            `已更新${value.scope === 'global' ? '全局' : '会话'}记忆（${value.id.slice(0, 8)}）：${value.content}`,
+          )
+        },
+      },
+      async execute(args = {}, exec) {
+        const agent = memoryAgentOf(exec)
+        const scope = args.scope ?? 'session'
+        assertGlobalScope(agent.session, { scope, confirm_global: args.confirm_global }, memorySettings)
+        const entry = await memoryStore.update(scope, String(agent.session.id), args.id, args.content)
+        return { ...entry, scope }
+      },
+    },
+    memory_remove: {
+      name: 'memory_remove',
+      description:
+        'Delete an existing memory by id or unique id prefix. Defaults to the current session; global requires the same explicit user request as memory_add.',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id'],
+        properties: {
+          id: { type: 'string', description: 'Full id or unique id prefix.' },
+          scope: memoryScopeParam('session (default) or global.'),
+          confirm_global: {
+            type: 'boolean',
+            description: 'Set true only for an explicitly user-approved global deletion.',
+          },
+        },
+      },
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['removed'],
+          properties: { removed: MEMORY_ENTRY_SCHEMA },
+        },
+        render(args, value) {
+          return memoryTextResult(`已删除记忆（${value.removed.id.slice(0, 8)}）：${value.removed.content}`)
+        },
+      },
+      async execute(args = {}, exec) {
+        const agent = memoryAgentOf(exec)
+        const scope = args.scope ?? 'session'
+        assertGlobalScope(agent.session, { scope, confirm_global: args.confirm_global }, memorySettings)
+        const removed = await memoryStore.remove(scope, String(agent.session.id), args.id)
+        return { removed: { ...removed, scope } }
+      },
+    },
+  }
+
   ctx.inject(['systemPrompt'], scope => {
+    // 记忆小节必须先注册：下面主管协议小节是 return 出去的，写在它后面的代码不会执行。
+    try {
+      // 记忆小节：所有会话都拿到内容（规则文本 + 当前记忆）；小节名单独取名，避免与宿主 dsh-session-memory 的小节重名。
+      scope.systemPrompt.section({ name: 'supervisor-session-memory', order: 3200, interpolate: false,
+        text: context => memorySectionText(context?.agent?.session?.id) })
+    } catch (error) { ctx.logger?.warn?.(`${name}: 记忆小节注入注册失败：${error.message}`) }
     try {
       return scope.systemPrompt.section({ name, order: 3150, interpolate: false, text: context => {
         const id = context?.agent?.session?.id
@@ -635,6 +865,11 @@ export function apply(ctx, config = {}) {
     } catch (error) { ctx.logger?.warn?.(`${name}: 注入注册失败：${error.message}`) }
   })
   ctx.inject(['tools'], scope => {
+    // 记忆工具全局注册，注册方式与原插件 dsh-session-memory 完全一致（scope.tools.register）：
+    // 主管会话、普通会话、下属子代理会话一律可见可调用；不做任何按会话的可见性门，execute 里也不再判身份。
+    try {
+      for (const definition of Object.values(memoryTools)) scope.tools.register(definition)
+    } catch (error) { ctx.logger?.warn?.(`${name}: 记忆工具注册失败：${error.message}`) }
     for (const [key, [description, run]] of Object.entries(tools)) {
       const tool = `supervisor_${key}`
       const definition = { name: tool, description, parameters: TOOL_SCHEMAS[tool],
@@ -655,7 +890,9 @@ export function apply(ctx, config = {}) {
         // Query the viewing agent, not its parent. Dispatch can precede agent creation.
         const visible = agent => {
           const id = agent?.session?.id
-          return !!id && jobs.loadSubordinate(String(id))?.sessionId === String(id)
+          // 读原始登记（含已关闭）：首轮 done 汇报已写 closedAt，续聊轮次若用 loadSubordinate
+          // 会得到 null，工具从列表消失，宿主报 unknown tool。重复汇报由 report() 回 duplicate，不重复回调。
+          return !!id && jobs.loadSubordinateRaw(String(id))?.sessionId === String(id)
         }
         scope.tools.include({
           get: (name, agent) => name === tool && visible(agent) ? definition : undefined,
