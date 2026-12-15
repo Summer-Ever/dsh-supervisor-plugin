@@ -55,7 +55,7 @@ function fixture(id, overrides = {}, prepare) {
 
 test('十三工具、主管与下属协议、全局和局部规则、停用隔离', async () => {
   const f = fixture('a')
-  assert.equal(Object.keys(f.tools).length, 17)
+  assert.equal(Object.keys(f.tools).length, 18)
   assert.equal(f.prompt(), '')
   await f.call('enable')
   await f.call('set_rules', { scope: 'global', rules: ['全局条目'] })
@@ -98,7 +98,7 @@ test('注入上下文和注册故障均告警，不破坏工具注册', () => {
   assert.match(f.warnings[0], /注入失败/)
   const broken = fixture('broken', { systemPrompt: { section() { throw Error('unsupported') } } })
   assert.match(broken.warnings[0], /注入注册失败.*unsupported/)
-  assert.equal(Object.keys(broken.tools).length, 17)
+  assert.equal(Object.keys(broken.tools).length, 18)
 })
 
 test('匿名连续和批量派发：相同中文任务与标签不重名，保留显式名称', async () => {

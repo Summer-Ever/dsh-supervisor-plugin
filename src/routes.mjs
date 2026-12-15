@@ -208,6 +208,58 @@ export async function resolveRoute(ctx,agent,args,cfg){
   if(notices.length) out.route_notice=notices
   return out
 }
+// ---- 自定义指派（supervisor_dispatch_custom）----
+// 只在自定义指派里放开模型覆盖：不调用 resolveRoute / pick()，显式 provider/model/reasoning_effort 原样透传给宿主激活。
+// 插件不做任何自动回退、候选链或失败后自动重派；预算钳制沿用普通派工同一套逻辑（上限取启用的 default 路由，缺失回落保守默认）。
+const CUSTOM_TEXT_LIMIT = 256
+function customField(key, value, required = false) {
+  if (value == null || value === '') {
+    if (required) throw Error(`自定义指派必须显式给出 ${key}`)
+    return ''
+  }
+  if (typeof value !== 'string') throw Error(`自定义指派 ${key} 必须是字符串`)
+  const text = value.trim()
+  if (!text) {
+    if (required) throw Error(`自定义指派必须显式给出 ${key}`)
+    return ''
+  }
+  if (text.length > CUSTOM_TEXT_LIMIT) throw Error(`自定义指派 ${key} 超过 ${CUSTOM_TEXT_LIMIT} 字符`)
+  if (/[\u0000-\u001f\u007f]/.test(text)) throw Error(`自定义指派 ${key} 不得包含控制字符`)
+  return text
+}
+export function resolveCustomDispatch(ctx, agent, args, cfg) {
+  const id = agent?.session?.id
+  if (args.route != null) throw Error('自定义指派不接受 route 参数：它不经过路由解析；需要走路由请用 supervisor_dispatch')
+  const notices = []
+  const note = (stage, code, message) => {
+    notices.push(message)
+    ctx?.logger?.warn?.(`[supervisor] ${id} custom: ${message}`)
+    recordIssue(id, stage, null, code)
+  }
+  const provider = customField('provider', args.provider, true)
+  const model = customField('model', args.model, true)
+  const effort = customField('reasoning_effort', args.reasoning_effort)
+  note('custom.dispatch', 'CUSTOM_DISPATCH', `自定义指派：实际使用 provider=${provider} model=${model} reasoning_effort=${effort || '未指定'}（主管显式指定，不经路由解析；插件不会自动回退或静默切换模型）`)
+  const out = { ...args, provider, model, reasoning_effort: effort, custom_dispatch: true }
+  delete out.route
+  const routes = Array.isArray(cfg?.routing?.routes) ? cfg.routing.routes : []
+  const base = routes.find(r => r.id === 'default' && r.enabled)
+  for (const k of caps) {
+    const cap = base && Number.isSafeInteger(base[k]) && base[k] >= 1 ? base[k] : DEFAULT_LIMITS[k.replace('max_', '')]
+    const requested = args[k]
+    if (requested != null) {
+      if (!Number.isSafeInteger(requested) || requested < 1) throw Error(`预算 ${k} 必须是正整数`)
+      if (requested > cap) note('custom.clamp', 'BUDGET_CLAMPED', `预算被钳制：${k} 请求 ${requested}，实际使用上限 ${cap}`)
+    }
+    out[k] = Math.min(requested ?? cap, cap)
+  }
+  out.route_notice = notices
+  return out
+}
+export function customDispatchHint() {
+  return '自定义指派 supervisor_dispatch_custom：仅当路由绑定的模型预设不可用或额度耗尽时使用，必须由主管显式给出 provider 与 model（可加 reasoning_effort 与预算 max_tokens/max_steps/max_minutes）。插件不会自动回退、不会静默切换模型，也不会在失败后自动重派；普通 supervisor_dispatch / supervisor_dispatch_batch 仍严格走路由，路由已保存时传入的模型一律被忽略。'
+}
+
 // ---- 只读 HTTP 通道（面板读取不再走命令通道）----
 // 注册 API 照第三方插件 dsh-purge 的既有用法：dsh-purge\lib\index.js:1550-1556
 //   ctx.inject(['webServer'], host => host.effect(() => host.webServer.register({kind:'exact',path,handler},label)))

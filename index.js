@@ -1,5 +1,5 @@
 import {recordIssue,marker} from './src/debug.mjs'
-import { installMode, modeState, resolveRoute, routeHint } from './src/routes.mjs'
+import { installMode, modeState, resolveRoute, routeHint, resolveCustomDispatch, customDispatchHint } from './src/routes.mjs'
 import { rememberJob, leadBrief, reviewJob, handoff, workKey } from './src/lead.mjs'
 import { focusFields, focusText } from './src/focus.mjs'
 import { limitsFor, budgetPrompt, account, isFlashModel } from './src/budget.mjs'
@@ -40,6 +40,7 @@ function protocol(ctx, context, budget) {
         if (!text?.trim()) throw Error('主管协议为空')
         parts.push(text, '向用户汇报进度直接回复消息。supervisor_report 仅供被派发的下属向上级汇报。supervisor_check_report 仅接受未关闭检查单的 check_id，不能传 child_id。')
         if (cfg.routing) parts.push(routeHint(cfg))
+        parts.push(customDispatchHint())
         const brief = leadBrief(cfg)
         if (brief) parts.push(brief)
         const open = cfg.checks.filter(c => !c.resolvedAt)
@@ -368,10 +369,13 @@ export function apply(ctx, config = {}) {
     return { ...ack, delivered }
   }
 
-  async function dispatch(args, supervisor, parent) {
+  async function dispatch(args, supervisor, parent, custom = false) {
     // 汇报协议只进入子代理提示词；登记/回调里的 task 保持干净，避免完成回调被 300 字协议刷屏。
     const cfg = db.loadSessionConfig(supervisor)
-    if (cfg.routing) args = await resolveRoute(ctx, parent, args, cfg)
+    // 自定义指派（supervisor_dispatch_custom）：不经过路由解析，显式 provider/model/reasoning_effort 原样透传。
+    // 普通派工（custom=false）行为完全不变，仍严格走 resolveRoute / pick()。
+    if (custom) args = resolveCustomDispatch(ctx, parent, args, cfg)
+    else if (cfg.routing) args = await resolveRoute(ctx, parent, args, cfg)
     else if (args.route != null) throw Error('当前会话未配置路由，请先在主管模式中保存并启用')
     // resolveRoute 把「覆盖被忽略 / 预算被钳制」记在 route_notice；必须带到派工回执，否则调用方只看到静默覆盖。
     const routeNotice = Array.isArray(args.route_notice) ? args.route_notice.map(String) : []
@@ -382,12 +386,14 @@ export function apply(ctx, config = {}) {
     const previous = args.previous_id ? owned(args.previous_id, supervisor) : null
     const prior = args.previous_id ? handoff(previous) : ''
     const flash = isFlashModel(args.model || parent.options?.model)
-    const key = JSON.stringify([workKey(supervisor, task, cwd, focus, args, parent), limits, args.route, args.max_depth])
+    const customModel = custom ? { provider: args.provider, model: args.model, reasoning_effort: args.reasoning_effort || '' } : null
+    const customFields = custom ? { custom_dispatch: true, custom_model: customModel } : {}
+    const key = JSON.stringify([workKey(supervisor, task, cwd, focus, args, parent), limits, args.route, args.max_depth, ...(custom ? ['custom-dispatch'] : [])])
     if (args.independent !== true) {
       for (const [id, job] of [...starting, ...rt.active]) {
         if (job.workKey !== key || job.controller.signal.aborted) continue
         if (starting.has(id) && !await job.ready) throw Error('相同派工启动失败，未复用。请核对失败回执。')
-        return { ok: true, child_id: id, supervisor, name: job.name, status: 'reused', reused: true, route_notice: routeNotice }
+        return { ok: true, child_id: id, supervisor, name: job.name, status: 'reused', reused: true, route_notice: routeNotice, ...customFields }
       }
     }
     const label = args.label?.trim() || task.slice(0,80)
@@ -401,7 +407,7 @@ export function apply(ctx, config = {}) {
     const childId = randomUUID(), controller = new AbortController()
     jobs.registerSubordinate({ sessionId: childId, supervisor, supervisorLabel: parent.session.meta?.title,
       title: label, task, cwd, provider: args.provider, model: args.model, ownerInstance: rt.instanceId })
-    jobs.updateSubordinate(childId, { name: childName, route: args.route, limits, ...focus, previousId: args.previous_id, handoff: prior })
+    jobs.updateSubordinate(childId, { name: childName, route: args.route, limits, ...focus, previousId: args.previous_id, handoff: prior, ...(custom ? { customDispatch: true, customModel } : {}) })
     const entry = { task, workKey: key, name: childName, supervisorId: supervisor, title: label, controller, startedAt: Date.now(), seq: ++seq }
     entry.cwd = cwd || parent.session.meta?.cwd
     entry.budget = { ...limits, flash, start: entry.startedAt, used: 0, completed: 0, incomplete: 0 }
@@ -460,7 +466,7 @@ export function apply(ctx, config = {}) {
         return finish(failure(error))
       }
     ).catch(error => ctx.logger?.warn?.(`${name}: ${childId} 结算失败 ${marker(recordIssue(supervisor,'dispatch.settle',error,'SETTLE_FAILED'))}`))
-    return { ok: true, child_id: childId, name: childName, supervisor, status: 'dispatched', route_notice: routeNotice }
+    return { ok: true, child_id: childId, name: childName, supervisor, status: 'dispatched', route_notice: routeNotice, ...customFields }
   }
 
   async function batch({ tasks }, id, parent) {
@@ -619,6 +625,7 @@ export function apply(ctx, config = {}) {
     enable: ['启用或停用本会话主管协议。', (args, id, parent) => activate(parent,args)],
     dispatch: ['派发单一目标，填写 scope 与 acceptance。完成后自动回调。', dispatch],
     dispatch_batch: ['批量派发，逐项返回成功或失败。', batch],
+    dispatch_custom: ['自定义指派：不经路由解析，必须显式给出 provider 与 model，可加 reasoning_effort 与预算；仅在路由绑定的模型预设不可用或额度耗尽时由主管显式使用。插件不会自动回退或静默切换模型。', (args, id, parent) => dispatch(args, id, parent, true)],
     status: ['查询本主管的派发和未关闭检查单；指定 child_id 查看详情。', status],
     review: ['主管核对已提交结果后记录证据，accepted 通过，revise 仅记录缺口，不自动重派。', (args, id) => reviewJob(owned(args.child_id, id), args)],
     report: ['仅供被派发的下属向上级汇报。done 终结派发。主管向用户汇报请直接回复。', report],

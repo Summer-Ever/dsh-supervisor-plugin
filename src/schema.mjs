@@ -22,12 +22,18 @@ const DISPATCH_PROPERTIES = {
   cwd: { type: 'string', description: '子代理初始工作目录' },
 }
 
+// 自定义指派：与普通派工同一组参数，但不含 route（它不经过路由解析）。
+const CUSTOM_DISPATCH_PROPERTIES = Object.fromEntries(
+  Object.entries(DISPATCH_PROPERTIES).filter(([key]) => key !== 'route'),
+)
+
 export const TOOL_SCHEMAS = {
   supervisor_enable: paramSchema({
     label: { type: 'string', description: '主管角色名，例如“软件开发主管”' },
     enabled: { type: 'boolean', description: '是否启用主管协议，默认 true' },
   }),
   supervisor_dispatch: paramSchema(DISPATCH_PROPERTIES, ['task']),
+  supervisor_dispatch_custom: paramSchema(CUSTOM_DISPATCH_PROPERTIES, ['task']),
   supervisor_dispatch_batch: paramSchema({
     tasks: {
       type: 'array',
