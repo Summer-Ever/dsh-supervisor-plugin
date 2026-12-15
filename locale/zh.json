@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "主管",
+    "description": "主管-执行多代理编排：派发子代理、自动回调、回执面板、超时看板与清理队列。",
+    "detail": "docs/DETAIL.md"
+  },
+  "local-supervisor-routes": {
+    "emptyTitle": "暂无可用模型",
+    "emptyNext": "下一步：到会话的模型/供应商设置里授权至少一个模型，然后点「刷新模型」。",
+    "routesGroup": "路由分组（可折叠）"
+  }
+}
