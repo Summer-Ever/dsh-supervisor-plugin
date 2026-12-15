@@ -51,7 +51,7 @@ export function reviewJob(row, { decision, evidence }) {
     }
     throw Error(`子代理 ${row.sessionId} 当前状态 ${row.status || 'unknown'} 不是可验收的终态结果，请等待其汇报结束`)
   }
-  if (!['accepted','revise'].includes(decision) || !evidence?.trim() || evidence.trim().length > 600) throw Error('需提供验收结论和 1–600 字证据或缺口')
+  if (!['accepted','revise'].includes(decision) || !evidence?.trim()) throw Error('需提供验收结论和非空证据或缺口')
   const review = { decision, evidence: evidence.trim(), at: Date.now() }
   jobs.updateSubordinate(row.sessionId, { review })
   if (decision === 'accepted') {

@@ -623,11 +623,11 @@ export function apply(ctx, config = {}) {
   installMode(ctx, activate)
   const tools = {
     enable: ['启用或停用本会话主管协议。', (args, id, parent) => activate(parent,args)],
-    dispatch: ['派发单一目标，填写 scope 与 acceptance。完成后自动回调。', dispatch],
-    dispatch_batch: ['批量派发，逐项返回成功或失败。', batch],
+    dispatch: ['派发单一目标，填写 scope 与 acceptance。完成后自动回调。scope/acceptance 不设字数上限，但请写得简短：只列关键事实与位置，不要长篇复述。', dispatch],
+    dispatch_batch: ['批量派发，逐项返回成功或失败。scope/acceptance 不设字数上限，但请写得简短：只列关键事实与位置，不要长篇复述。', batch],
     dispatch_custom: ['自定义指派：不经路由解析，必须显式给出 provider 与 model，可加 reasoning_effort 与预算；仅在路由绑定的模型预设不可用或额度耗尽时由主管显式使用。插件不会自动回退或静默切换模型。', (args, id, parent) => dispatch(args, id, parent, true)],
     status: ['查询本主管的派发和未关闭检查单；指定 child_id 查看详情。', status],
-    review: ['主管核对已提交结果后记录证据，accepted 通过，revise 仅记录缺口，不自动重派。', (args, id) => reviewJob(owned(args.child_id, id), args)],
+    review: ['主管核对已提交结果后记录证据，accepted 通过，revise 仅记录缺口，不自动重派。证据不设字数上限，但请写得简短：只列关键事实与位置，不要长篇复述。', (args, id) => reviewJob(owned(args.child_id, id), args)],
     report: ['仅供被派发的下属向上级汇报。done 终结派发。主管向用户汇报请直接回复。', report],
     check_report: ['逐张关闭 watchdog 检查单。', resolveCheck],
     set_rules: ['设置本会话或全局规则。禁止写入密钥、令牌或口令。', rules],

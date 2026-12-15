@@ -13,8 +13,8 @@ const DISPATCH_PROPERTIES = {
   route: { type:'string', description:'当前会话配置的执行路由 ID，启用路由后省略使用 default' },
   previous_id: { type: 'string', description: '补验或换方法时传入本主管已结束的 child_id，自动交接证据' },
   independent: { type: 'boolean', description: '仅有意独立复核同一任务时设 true，默认复用相同在途任务' },
-  scope: { type: 'string', maxLength: 500, description: '允许处理的范围、排除项和停止条件' },
-  acceptance: { type: 'string', maxLength: 500, description: '可验证的交付标准和所需证据' },
+  scope: { type: 'string', description: '允许处理的范围、排除项和停止条件（不设字数上限，但请写得简短：只列关键边界与位置，不要长篇复述）' },
+  acceptance: { type: 'string', description: '可验证的交付标准和所需证据（不设字数上限，但请写得简短：只列关键事实与位置，不要长篇复述）' },
   max_tokens: { type: 'integer', minimum: 1, default: 400000, description: '单次派工累计输入输出 Token 上限，省略时按保守默认 400000；DS Flash 和 MiniMax M4 默认 400000，其他 2000000' },
   max_steps: { type: 'integer', minimum: 1, default: 24, description: '完成步数上限，省略时按保守默认 24；DS Flash 和 MiniMax M4 默认 24，其他 80' },
   max_minutes: { type: 'integer', minimum: 1, default: 20, description: '派工分钟上限，省略时按保守默认 20；DS Flash 和 MiniMax M4 默认 20，其他 60' },
@@ -51,7 +51,7 @@ export const TOOL_SCHEMAS = {
   supervisor_review: paramSchema({
     child_id: { type: 'string' },
     decision: { type: 'string', enum: ['accepted', 'revise'] },
-    evidence: { type: 'string', minLength: 1, maxLength: 600, description: '实际核对的证据或具体缺口' },
+    evidence: { type: 'string', minLength: 1, description: '实际核对的证据或具体缺口（不设字数上限，但请写得简短：只列关键事实与位置，不要长篇复述）' },
   }, ['child_id','decision','evidence']),
   supervisor_report: paramSchema({
     outcome: { type: 'string', enum: ['running', 'resumed', 'stalled', 'done', 'blocked', 'need-approval'] },

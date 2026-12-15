@@ -7,12 +7,15 @@ export function excerpt(value, limit) {
   return text.slice(0, head) + '…[中段省略]…' + text.slice(-(limit - head))
 }
 
+// 不设字数上限：只要求是文本且非空（给了就必须有内容）。简短与否由工具说明提示模型自觉。
 export function focusFields(args) {
   const fields = {}
   for (const key of ['scope', 'acceptance']) {
     if (args[key] == null) continue
-    if (typeof args[key] !== 'string' || args[key].length > 500) throw Error(`${key} 须为最多 500 字的文本`)
-    if (args[key].trim()) fields[key] = args[key].trim()
+    if (typeof args[key] !== 'string') throw Error(`${key} 须为文本`)
+    const text = args[key].trim()
+    if (!text) throw Error(`${key} 不能为空：请给出要点，写得简短即可`)
+    fields[key] = text
   }
   return fields
 }
